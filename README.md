@@ -68,21 +68,32 @@ The train/test split and CV folds are grouped by speaker to avoid speaker leakag
 ## Shared Modality Experiments
 
 `--splits-dir` is a shared speaker-split cache. The first run in an empty
-directory creates `final_train.csv`, `final_val.csv`, `final_test.csv`, and the
-`foldN_train.csv`/`foldN_val.csv` files. Audio-only, text-only, and fusion runs
-must use the same directory, target, and ASR/demo cohort. Later runs reuse those
-exact speaker assignments; the seed and split fractions apply only when the
-cache is first created. The requested fold count must still match. If a
+directory creates `final_train.csv`, `final_val.csv`, `final_test.csv`, and
+`cv_non_test/foldN_train.csv`/`cv_non_test/foldN_val.csv`. The outer folds cover
+all non-test speakers (train plus validation); with `--test-frac 0`, that is the
+entire eligible dataset. Audio-only, text-only, and fusion runs must use the same
+directory, target, and ASR/demo cohort. Later runs reuse those exact speaker
+assignments; the seed and split fractions apply only when the cache is first
+created. The requested fold count must still match. If a
 populated directory does not match the current speaker roster or fold count,
 the program stops instead of silently making new folds. Keep `--questions` out
 of the split definition: all valid ASR questions establish the shared cohort,
-while the selected questions control only text modeling. Start with an empty cache directory or one created
-by this pipeline; legacy per-fold split folders without `final_*.csv` are not
-silently imported.
+while the selected questions control only text modeling. Start with an empty
+cache directory or one created by this pipeline; legacy per-fold split folders
+without `final_*.csv` are not silently imported. Existing train-only fold
+caches remain untouched; the first run with the full-cohort fold layout creates
+`cv_non_test/` and retrains any cached question model whose recorded speaker
+roster differs.
 
 Set a nonzero `--test-frac` to reserve a final held-out test set. Audio-only and
 text-only report that final-test result; the current fusion stage reports its
-outer-fold CV metrics and does not score the reserved final test. The examples
+outer-fold CV metrics and does not score the reserved final test. OOF output
+aggregation now verifies that each expected non-test speaker appears in exactly
+one validation fold; stale or incomplete modality caches are recomputed instead
+of being silently copied. Regression meta-models standardize input features
+inside each training fold, and the scaler is saved with the model. Target
+normalization is also fold-local; RMSE and MAE remain reported in the original
+score units. The examples
 below reserve 10%; set `--test-frac 0` only when you intentionally want no final
 holdout. Use a separate output directory for each model/configuration, but the
 same `--splits-dir`.
