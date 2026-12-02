@@ -65,7 +65,142 @@ python -m asr_clinical.train \
 
 The train/test split and CV folds are grouped by speaker to avoid speaker leakage.
 
-## Existing Split Files
+## Shared Modality Experiments
+
+`--splits-dir` is a shared speaker-split cache. The first run in an empty
+directory creates `final_train.csv`, `final_val.csv`, `final_test.csv`, and the
+`foldN_train.csv`/`foldN_val.csv` files. Audio-only, text-only, and fusion runs
+must use the same directory, target, and ASR/demo cohort. Later runs reuse those
+exact speaker assignments; the seed and split fractions apply only when the
+cache is first created. The requested fold count must still match. If a
+populated directory does not match the current speaker roster or fold count,
+the program stops instead of silently making new folds. Keep `--questions` out
+of the split definition: all valid ASR questions establish the shared cohort,
+while the selected questions control only text modeling. Start with an empty cache directory or one created
+by this pipeline; legacy per-fold split folders without `final_*.csv` are not
+silently imported.
+
+Set a nonzero `--test-frac` to reserve a final held-out test set. Audio-only and
+text-only report that final-test result; the current fusion stage reports its
+outer-fold CV metrics and does not score the reserved final test. The examples
+below reserve 10%; set `--test-frac 0` only when you intentionally want no final
+holdout. Use a separate output directory for each model/configuration, but the
+same `--splits-dir`.
+
+### Audio-only sweep
+
+Acoustic features are the only model inputs. ASR is read only to establish the
+same labeled cohort and folds as the text/fusion runs. `--audio-top-k` selects
+acoustic features inside each training fold; the default keeps all features.
+The stage skips language-model training, HPO, and fusion, supports the configured
+ensemble, and writes OOF predictions/metrics plus a final-test prediction when
+the test split is nonempty. It also saves OOF SHAP rankings in
+`audio_only/shap_feature_importance.csv` and the top N in
+`audio_only/shap_top_features.csv`.
+
+```bash
+COMMON=(
+  --asr-file data/asr.txt
+  --demo-file data/demographic_info.csv
+  --target-column class1
+  --task classification
+  --splits-dir outputs/shared_class1_splits
+  --train-frac 0.8 --val-frac 0.1 --test-frac 0.1
+  --n-cv-folds 5
+  --use-ensemble
+  --ensemble-models linear random_forest hist_gradient_boosting svm knn
+  --ensemble-weights 1.0 1.0 0.5 0.5 0.5
+)
+
+python -m asr_clinical.question_ensemble_fusion \
+  --stage audio-only "${COMMON[@]}" \
+  --audio-features-file data/audio_features_set1.csv \
+  --audio-top-k 40 --shap-top-n 10 \
+  --output-dir outputs/audio_set1_k40
+
+python -m asr_clinical.question_ensemble_fusion \
+  --stage audio-only "${COMMON[@]}" \
+  --audio-features-file data/audio_features_set2.csv \
+  --audio-top-k 80 --shap-top-n 10 \
+  --output-dir outputs/audio_set2_k80
+```
+
+### Text-only sweep
+
+`--questions` sets the candidate questions and `--top-k` optionally ranks/selects
+the best K questions using training-fold-only question models. The text meta-model
+can also be an ensemble. `--run-llm-feature-selection` with
+`--feature-selection-top-n` selects embedding dimensions inside each training
+fold; do not combine it with a non-`none` `--embedding-reduction` setting.
+
+```bash
+python -m asr_clinical.question_ensemble_fusion \
+  --stage text-only "${COMMON[@]}" \
+  --model-name distilroberta-base \
+  --questions Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 \
+  --top-k 5 \
+  --run-llm-feature-selection --feature-selection-top-n 40 \
+  --embedding-layer -1 --embedding-pooling mean \
+  --epochs 5 --output-dir outputs/text_qtop5_emb40
+
+python -m asr_clinical.question_ensemble_fusion \
+  --stage text-only "${COMMON[@]}" \
+  --model-name distilroberta-base \
+  --questions Q1 Q2 Q8 Q10 Q13 --top-k 3 \
+  --embedding-reduction none --epochs 5 \
+  --output-dir outputs/text_q1_q2_q8_q10_q13_top3
+```
+
+The text-only stage skips HPO and fusion. Results are saved under
+`<output-dir>/text_only/`, including per-fold predictions, aggregate metrics,
+question-selection scores, embeddings, and the final meta-model.
+
+### Fuse The Chosen Runs
+
+Choose the best text and audio runs by their speaker-level CV metrics. Copy their
+prediction folders into a new fusion output directory, then run `--stage fusion`
+with the same split cache and cohort. The fusion stage finds those saved
+predictions and uses them as the text-only/audio-only baselines while computing
+the requested fusion methods. Fusion can still run its HPO/embedding steps when
+their caches are absent; the audio-only and text-only stages themselves do not
+run HPO.
+
+```bash
+BEST_TEXT=outputs/text_qtop5_emb40
+BEST_AUDIO=outputs/audio_set1_k40
+FUSION_OUT=outputs/best_fusion
+mkdir -p "$FUSION_OUT/text_only" "$FUSION_OUT/audio_only"
+cp -R "$BEST_TEXT/text_only/." "$FUSION_OUT/text_only/"
+cp -R "$BEST_AUDIO/audio_only/." "$FUSION_OUT/audio_only/"
+
+python -m asr_clinical.question_ensemble_fusion \
+  --stage fusion \
+  --asr-file data/asr.txt \
+  --demo-file data/demographic_info.csv \
+  --target-column class1 --task classification \
+  --model-name distilroberta-base \
+  --audio-features-file data/audio_features_set1.csv \
+  --questions Q1 Q2 Q3 Q4 Q5 Q6 Q7 Q8 Q9 Q10 Q11 Q12 Q13 \
+  --top-k 5 --audio-top-k 40 --splits-dir outputs/shared_class1_splits \
+  --train-frac 0.8 --val-frac 0.1 --test-frac 0.1 --n-cv-folds 5 \
+  --use-ensemble \
+  --ensemble-models linear random_forest hist_gradient_boosting svm knn \
+  --ensemble-weights 1.0 1.0 0.5 0.5 0.5 \
+  --run-llm-feature-selection --feature-selection-top-n 40 \
+  --fusion-methods all --fusion-novel all \
+  --embedding-reduction none --output-dir "$FUSION_OUT"
+```
+
+The selected text/audio output directories must come from runs with the same
+target, shared splits, and fold count. For text question selection, pass the same
+`--questions` and `--top-k` to fusion. Audio SHAP describes acoustic input
+features; question-specific LLM embedding dimensions are high-dimensional and
+not a useful substitute for question-level importance.
+
+## Existing Split Files For `train.py`
+
+This is the separate `asr_clinical.train` CLI. The shared split-cache workflow
+for `question_ensemble_fusion` is described above.
 
 If you already generated speaker-safe splits, place files like this in one folder:
 
