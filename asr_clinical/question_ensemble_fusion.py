@@ -3219,11 +3219,11 @@ def apply_fusion_method(
 
     is_classification = (args.task == "classification")
 
-    # FIX #13: bring ytr/yva into the same space as predictions.
-    if not is_classification and _Y_STATS["normalized"] and len(ytr) > 0:
-        if abs(float(np.nanmean(ytr))) > 1.0:
-            ytr = _normalize(ytr)
-            yva = _normalize(yva)
+    # Callers pass original-scale targets; all regression fusion branches
+    # consume normalized targets, regardless of the target's numeric range.
+    if not is_classification and _Y_STATS["normalized"]:
+        ytr = _normalize(ytr)
+        yva = _normalize(yva)
 
     # ------------------------------------------------------------------
     #  Helper: standardise per modality, then weight, then concat.
@@ -4519,6 +4519,18 @@ def run_meta_fusion(out_dir: Path, args):
     meta_version_file = meta_dir / 'meta_fusion_version.txt'
     meta_version = "cross_fitted_weights_v1"
 
+    coverage_path = fusion_dir / "oof_coverage_status.json"
+    if not coverage_path.exists():
+        print("❌ OOF coverage status is missing; run the fusion stage first.")
+        return None
+    try:
+        coverage = json.loads(coverage_path.read_text(encoding="utf-8"))
+    except Exception:
+        coverage = {}
+    if not coverage.get("complete", False):
+        print("❌ Fusion OOF predictions are incomplete; refusing meta-fusion.")
+        return None
+
     force = getattr(args, 'force_recompute', False)
     if (not meta_version_file.exists()
             or meta_version_file.read_text().strip() != meta_version):
@@ -4625,15 +4637,46 @@ def _find_precomputed_source(out_dir: Path, method: str) -> Optional[Path]:
     return None
 
 
-def _copy_precomputed_method(out_dir: Path, method: str,
-                              fusion_dir: Path) -> Optional[Dict]:
-    """Copy a pre-computed method's artefacts verbatim into fusion_dir.
+def _input_file_fingerprints(named_paths):
+    fingerprints = {}
+    for name, source in named_paths.items():
+        path = Path(source) if source else None
+        if path is not None and path.is_file():
+            stat = path.stat()
+            fingerprints[name] = {
+                "path": str(path.resolve()),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+    return fingerprints
 
-    FIX #30: text_only/audio_only metrics in fusion_results/ MUST equal
-    the source metrics — so we copy, never re-compute.
+
+def _copy_precomputed_method(out_dir: Path, method: str,
+                              fusion_dir: Path,
+                              expected_speakers_by_fold=None,
+                              args=None) -> Optional[Dict]:
+    """Copy a complete pre-computed method into fusion_dir.
+
+    Previously, text_only/audio_only metrics were always copied. Reuse now
+    requires complete per-fold and pooled OOF coverage for the current roster.
     """
     src = _find_precomputed_source(out_dir, method)
     if src is None:
+        return None
+
+    has_per_fold = bool(list(src.glob('fold*_predictions.csv'))
+                        or list(src.glob('fold*_oof_predictions.csv')))
+    info = {
+        'source': src,
+        'method': method,
+        'has_per_fold': has_per_fold,
+        'per_fold_dir': src if has_per_fold else None,
+    }
+    if (expected_speakers_by_fold is not None
+            and not _precomputed_covers_folds(
+                info, expected_speakers_by_fold, args)):
+        print(f"    ⚠️ {method}: saved predictions do not cover the current folds; "
+              "will recompute this modality.")
         return None
 
     src_metrics = ((src / 'aggregate_metrics.json') if src != out_dir
@@ -4664,14 +4707,8 @@ def _copy_precomputed_method(out_dir: Path, method: str,
     if src_fold.exists():
         shutil.copy2(src_fold, fusion_dir / f'{method}_fold_metrics.csv')
 
-    has_per_fold = bool(list(src.glob('fold*_predictions.csv'))
-                        or list(src.glob('fold*_oof_predictions.csv')))
-    return {
-        'source': src,
-        'metrics': loaded_metrics,
-        'has_per_fold': has_per_fold,
-        'per_fold_dir': src if has_per_fold else None,
-    }
+    info['metrics'] = loaded_metrics
+    return info
 
 
 def _load_per_fold_predictions(info: Dict, fold_idx: int,
@@ -4705,8 +4742,138 @@ def _load_per_fold_predictions(info: Dict, fold_idx: int,
     return None
 
 
+def _speaker_key(values):
+    return pd.Series(values, dtype="string").str.strip().str.casefold()
+
+
+def _expected_oof_speakers(outer_folds):
+    return {
+        str(fold_idx): set(_speaker_key(fold_val["speaker_id"]).dropna())
+        for fold_idx, (_, fold_val) in enumerate(outer_folds)
+    }
+
+
+def _validate_oof_coverage(predictions, expected_speakers_by_fold, context):
+    """Require exactly one OOF prediction for each expected speaker/fold."""
+    if predictions is None or predictions.empty:
+        raise ValueError(f"{context}: no OOF predictions were produced.")
+    if not {"speaker_id", "fold"}.issubset(predictions.columns):
+        raise ValueError(f"{context}: OOF predictions must include speaker_id and fold.")
+
+    actual = predictions[["speaker_id", "fold"]].copy()
+    actual["speaker_key"] = _speaker_key(actual["speaker_id"])
+    actual["fold_key"] = actual["fold"].astype(str).str.strip()
+    actual["fold_key"] = actual["fold_key"].str.replace(r"\.0$", "", regex=True)
+    if actual.duplicated(["fold_key", "speaker_key"]).any():
+        raise ValueError(f"{context}: duplicate OOF predictions found for a speaker/fold.")
+
+    expected_pairs = {
+        (str(fold).replace(".0", ""), str(speaker).strip().casefold())
+        for fold, speakers in expected_speakers_by_fold.items()
+        for speaker in speakers
+    }
+    actual_pairs = set(zip(actual["fold_key"], actual["speaker_key"]))
+    missing = expected_pairs - actual_pairs
+    unexpected = actual_pairs - expected_pairs
+    if missing or unexpected:
+        sample = lambda pairs: sorted(pairs)[:8]
+        raise ValueError(
+            f"{context}: incomplete OOF coverage: expected "
+            f"{len(expected_pairs)} speaker-fold predictions, found "
+            f"{len(actual_pairs)}; missing examples={sample(missing)}, "
+            f"unexpected examples={sample(unexpected)}."
+        )
+
+
+def _precomputed_covers_folds(info, expected_speakers_by_fold, args=None):
+    if not info.get("has_per_fold"):
+        return False
+    if args is not None:
+        config_name = ("text_only_config.json" if info.get("method") == "text_only"
+                       else "audio_only_config.json")
+        config_path = info["source"] / config_name
+        if not config_path.exists():
+            return False
+        try:
+            config = json.loads(config_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        for key, value in (("task", args.task),
+                           ("target_column", args.target_column),
+                           ("regression_mode", args.regression_mode),
+                           ("meta_model", args.meta_model),
+                           ("seed", args.seed),
+                           ("n_cv_folds", args.n_cv_folds),
+                           ("ensemble", bool(args.use_ensemble)),
+                           ("ensemble_models", list(args.ensemble_models)),
+                           ("ensemble_weights", args.ensemble_weights),
+                           ("ensemble_voting", args.ensemble_voting)):
+            if config.get(key) != value:
+                return False
+        expected_inputs = _input_file_fingerprints({
+            "asr_file": args.asr_file,
+            "demo_file": args.demo_file,
+            **({"audio_features_file": args.audio_features_file}
+               if info.get("method") == "audio_only" else {}),
+        })
+        if config.get("input_files") != expected_inputs:
+            return False
+        if args.task == "regression" and config.get(
+                "regression_feature_scaling") != "fold_train_standard_scaler_v1":
+            return False
+        if info.get("method") == "text_only":
+            if (config.get("model_name") != args.model_name
+                    or config.get("questions") != [
+                        str(q).strip().upper() for q in args.questions]
+                    or config.get("top_k_questions") != args.top_k):
+                return False
+        else:
+            if (config.get("audio_features_file") != str(args.audio_features_file)
+                    or config.get("audio_top_k") != args.audio_top_k):
+                return False
+    for fold_key, expected in expected_speakers_by_fold.items():
+        try:
+            fold_idx = int(fold_key)
+        except (TypeError, ValueError):
+            return False
+        loaded = _load_per_fold_predictions(
+            info, fold_idx, len(expected), expected_speaker_ids=expected)
+        if loaded is None:
+            return False
+
+    source = info["source"]
+    method = info.get("method")
+    pooled_path = next((path for path in (
+        source / "oof_predictions.csv", source / "predictions.csv",
+        source / f"{method}_oof_predictions.csv",
+        source / f"{method}_predictions.csv")
+        if path.exists()), None)
+    if pooled_path is None:
+        return False
+    try:
+        pooled = pd.read_csv(pooled_path)
+        _validate_oof_coverage(
+            pooled, expected_speakers_by_fold,
+            f"Cached predictions at {pooled_path}")
+    except Exception:
+        return False
+    return True
+
+
 def _fusion_results_complete(fusion_dir: Path, all_methods: List[str]) -> bool:
     if not fusion_dir.exists():
+        return False
+    status_path = fusion_dir / "oof_coverage_status.json"
+    if not status_path.exists():
+        print("  ⚠️ OOF coverage status is missing; fusion cache must be rebuilt")
+        return False
+    try:
+        status = json.loads(status_path.read_text(encoding="utf-8"))
+    except Exception:
+        print("  ⚠️ OOF coverage status is unreadable; fusion cache must be rebuilt")
+        return False
+    if not status.get("complete", False):
+        print("  ⚠️ Previous fusion run reported incomplete OOF coverage")
         return False
     required = {f'{m}_aggregate_metrics.json' for m in all_methods}
     existing = {p.name for p in fusion_dir.glob('*_aggregate_metrics.json')}
@@ -4875,6 +5042,8 @@ _FOLD_TRAIN_RE = re.compile(r"^fold(\d+)_train\.csv$")
 
 def _load_or_create_outer_folds(splits_dir, train_df, args):
     """Load or persist outer folds, keeping their speaker IDs fixed."""
+    splits_dir = Path(splits_dir)
+    splits_dir.mkdir(parents=True, exist_ok=True)
     candidates = list(splits_dir.glob("fold*_train.csv"))
     pairs, skipped = [], []
     for p in candidates:
@@ -4937,7 +5106,7 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
             if tr_keys | va_keys != expected_speakers:
                 raise ValueError(
                     f"Cached fold {fold_idx} speaker roster differs from the "
-                    "current final-train roster. Refusing to choose new folds; "
+                    "current CV roster. Refusing to choose new folds; "
                     "use the same cohort or a separate --splits-dir."
                 )
             val_seen.extend(va_keys)
@@ -4950,7 +5119,7 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
             folds.append((fold_train, fold_val))
         if set(val_seen) != expected_speakers or len(val_seen) != len(expected_speakers):
             raise ValueError(
-                "Cached validation folds must assign every final-train speaker "
+                "Cached validation folds must assign every CV speaker "
                 "to exactly one fold. Refusing to regenerate them."
             )
         return folds
@@ -5006,11 +5175,96 @@ def _restore_rationale_column(split_df: pd.DataFrame,
     return result
 
 
+def _cv_data_and_cache_dir(splits_dir, train_df, val_df):
+    """Build outer CV from every non-test speaker and keep its cache separate."""
+    cv_df = pd.concat([train_df, val_df], ignore_index=True)
+    if cv_df.empty:
+        raise ValueError("No speakers are available for outer cross-validation.")
+    train_speakers = set(_speaker_key(train_df["speaker_id"]).dropna())
+    val_speakers = set(_speaker_key(val_df["speaker_id"]).dropna())
+    if train_speakers & val_speakers:
+        raise ValueError("Final train and validation splits overlap by speaker.")
+    fold_cache_dir = Path(splits_dir) / "cv_non_test"
+    fold_cache_dir.mkdir(parents=True, exist_ok=True)
+    return cv_df.reset_index(drop=True), fold_cache_dir
+
+
+def _question_model_roster(fold_dir, train_rows, val_rows, args,
+                           best_hparams=None):
+    """Invalidate cached per-question checkpoints when their split/config changed."""
+    speaker_ids = lambda rows: sorted(set(
+        _speaker_key(rows["speaker_id"]).dropna().tolist()))
+    rationale_path = Path(getattr(args, "rationale_file", "") or "")
+    rationale_stat = rationale_path.stat() if rationale_path.is_file() else None
+    state = {
+        "train_speakers": speaker_ids(train_rows),
+        "validation_speakers": speaker_ids(val_rows),
+        "model_name": str(args.model_name),
+        "task": str(args.task),
+        "target_column": str(args.target_column),
+        "max_length": int(args.max_length),
+        "batch_size": int(args.batch_size),
+        "epochs": args.epochs,
+        "learning_rate": float(args.learning_rate),
+        "weight_decay": float(args.weight_decay),
+        "warmup_ratio": float(args.warmup_ratio),
+        "patience": int(args.patience),
+        "class_weights": str(args.class_weights),
+        "loss": str(args.loss),
+        "focal_gamma": float(args.focal_gamma),
+        "frozen_text": bool(getattr(args, "frozen_text", False)),
+        "use_raft": bool(getattr(args, "use_raft", False)),
+        "y_grid_size": int(getattr(args, "y_grid_size", 101)),
+        "y_grid_min": getattr(args, "y_grid_min", None),
+        "y_grid_max": getattr(args, "y_grid_max", None),
+        "raft_temperature": float(getattr(args, "raft_temperature", 1.0)),
+        "raft_weight": float(getattr(args, "raft_weight", 1.0)),
+        "use_tract": bool(getattr(args, "use_tract", False)),
+        "rationale_column": str(getattr(args, "rationale_column", "rationale_final")),
+        "tract_generation_tokens": int(
+            getattr(args, "tract_generation_tokens", 128)),
+        "best_hparams": best_hparams,
+        "rationale_file": str(rationale_path) if rationale_path.is_file() else None,
+        "rationale_file_mtime_ns": rationale_stat.st_mtime_ns if rationale_stat else None,
+    }
+    source_files = {}
+    for name in ("asr_file", "demo_file", "rationale_file"):
+        source = Path(getattr(args, name, "") or "")
+        if source.is_file():
+            stat = source.stat()
+            source_files[name] = {
+                "path": str(source.resolve()),
+                "size": stat.st_size,
+                "mtime_ns": stat.st_mtime_ns,
+            }
+    state["source_files"] = source_files
+    state = convert_to_serializable(state)
+    state_path = Path(fold_dir) / "question_model_roster.json"
+    previous = None
+    if state_path.exists():
+        try:
+            previous = json.loads(state_path.read_text(encoding="utf-8"))
+        except Exception:
+            previous = None
+    has_cached_questions = (Path(fold_dir) / "question_models").exists()
+    stale = (previous != state) if previous is not None else has_cached_questions
+    if stale and not getattr(args, "force_embeddings", False):
+        print(f"  Cached question models in {fold_dir} do not match the current "
+              "speaker split/config; retraining them.")
+        args.force_embeddings = True
+    return state_path, state
+
+
+def _save_question_model_roster(state_path, state):
+    state_path.write_text(
+        json.dumps(convert_to_serializable(state), indent=2), encoding="utf-8")
+
+
 # FIX #20 — single-modality meta-model trainer
 def _fit_single_modality_model(Xtr, Xva, ytr_original, args):
     """Train a single-modality meta-model (text or audio)."""
-    model = make_meta_model(args)
     is_regression = (args.task == "regression")
+    model = _make_modality_estimator(args)
     use_original_y = (
         is_regression and
         getattr(args, "regression_mode", "none") not in (None, "", "none")
@@ -5057,7 +5311,8 @@ def _save_fold_method_outputs(method, fold_idx, val_df, y_true, y_pred_raw,
 
 # FIX #25 — aggregate + write per-method fusion artefacts
 def _aggregate_and_save(method, fold_records, out_dir, args,
-                         subgroup_ids=None) -> None:
+                         subgroup_ids=None,
+                         expected_speakers_by_fold=None) -> None:
     """Aggregate per-fold records into leakage_safe_5fold artefacts."""
     if not fold_records:
         return
@@ -5094,6 +5349,18 @@ def _aggregate_and_save(method, fold_records, out_dir, args,
 
     combined = pd.concat(parts, ignore_index=True)
 
+    if expected_speakers_by_fold is not None:
+        status_path = out_dir / f"{method}_oof_coverage_status.json"
+        try:
+            _validate_oof_coverage(
+                combined, expected_speakers_by_fold, f"{method} aggregation")
+        except Exception as exc:
+            status_path.write_text(json.dumps({
+                "complete": False,
+                "error": str(exc),
+            }, indent=2), encoding="utf-8")
+            raise
+
     combined.attrs["denormalized"] = True
 
     if uncalibrated is not None:
@@ -5118,6 +5385,14 @@ def _aggregate_and_save(method, fold_records, out_dir, args,
           f"all=[{_fmt_metrics(metrics_struct['all'], args.task)}]"
           + (f", subgroup=[{_fmt_metrics(metrics_struct['subgroup'], args.task)}]"
              if metrics_struct.get('subgroup') else ""))
+    if expected_speakers_by_fold is not None:
+        status_path.write_text(json.dumps({
+            "complete": True,
+            "expected_speaker_fold_predictions": int(sum(
+                len(speakers) for speakers in expected_speakers_by_fold.values())),
+            "prediction_rows": int(len(combined)),
+            "folds": len(expected_speakers_by_fold),
+        }, indent=2), encoding="utf-8")
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -5134,10 +5409,9 @@ def run_leakage_safe_fusion(args):
     """The 5-fold leakage-safe fusion pipeline.
 
     FIX #33 — corrected logic:
-      1. text_only and audio_only are NEVER re-fit. Their aggregate
-         metrics and predictions are COPIED from <out>/text_only/ and
-         <out>/audio_only/ into fusion_results/leakage_safe_5fold/.
-      2. Only the OTHER 12 methods are computed in the fold loop.
+      1. text_only/audio_only artefacts are reused only when their pooled and
+         per-fold OOF predictions match the current non-test speaker roster.
+      2. Stale modality predictions are recomputed with the current folds.
       3. HPO is skipped if <out>/best_hparams.json exists.
       4. Full pipeline is skipped if fusion_results is already complete.
     """
@@ -5174,24 +5448,37 @@ def run_leakage_safe_fusion(args):
                       if run_feature_selection else None)
     fusion_dir = out_dir / "fusion_results" / "leakage_safe_5fold"
     fusion_dir.mkdir(parents=True, exist_ok=True)
+    splits_dir = (Path(args.splits_dir) if getattr(args, "splits_dir", None)
+                  else out_dir / "splits")
     force_recompute = getattr(args, 'force_recompute', False)
 
-    # ---- STEP 0: COPY precomputed text/audio (never re-compute) ----
-    print("\n[0/6] Copying pre-computed text_only / audio_only...")
+    # Modality artefacts are copied only after the current fold roster is known.
+    print("\n[0/6] Will validate saved text/audio predictions against current folds...")
     precomputed = {}
-    for method in ('text_only', 'audio_only'):
-        info = _copy_precomputed_method(out_dir, method, fusion_dir)
-        if info is not None:
-            precomputed[method] = info
-            kind = "per-fold" if info['has_per_fold'] else "aggregate-only"
-            print(f"  ✓ {method}: {info['source']} ({kind})")
-        else:
-            print(f"  ⚠️ {method}: no pre-computed folder — will compute fresh")
 
     rationale_path = Path(getattr(args, "rationale_file", "") or "")
     rationale_stat = (rationale_path.stat() if rationale_path.is_file() else None)
+    cohort_inputs = _input_file_fingerprints({
+        "asr_file": args.asr_file,
+        "demo_file": args.demo_file,
+    })
     reduction_config = {
+        "oof_coverage": "full_non_test_cohort_v1",
+        "task": str(args.task),
+        "target_column": str(args.target_column),
+        "splits_dir": str(splits_dir.resolve()),
+        "n_cv_folds": int(args.n_cv_folds),
+        "seed": int(args.seed),
+        "cohort_inputs": cohort_inputs,
+        "questions": [str(q).upper() for q in args.questions],
+        "top_k_questions": getattr(args, "top_k", None),
         "model_name": str(args.model_name),
+        "meta_model": str(args.meta_model),
+        "regression_mode": str(args.regression_mode),
+        "use_ensemble": bool(args.use_ensemble),
+        "ensemble_models": list(args.ensemble_models),
+        "ensemble_weights": args.ensemble_weights,
+        "ensemble_voting": str(args.ensemble_voting),
         "audio_top_k": getattr(args, "audio_top_k", None),
         "audio_features_file": str(getattr(args, "audio_features_file", "") or ""),
         "embedding_layer": str(getattr(args, "embedding_layer", "-1")),
@@ -5211,6 +5498,7 @@ def run_leakage_safe_fusion(args):
         reduction_config["target_scaling"] = "fold_train_only_v1"
         # [R2][R4][R6] settings that change outputs invalidate the cache
         reduction_config["regression_improvements"] = {
+            "feature_scaling": "fold_train_standard_scaler_v1",
             "use_raft": bool(getattr(args, "use_raft", False)),
             "y_grid_size": int(getattr(args, "y_grid_size", 101)),
             "raft_temperature": float(getattr(args, "raft_temperature", 1.0)),
@@ -5266,6 +5554,12 @@ def run_leakage_safe_fusion(args):
         force_recompute = True
     config_path.write_text(json.dumps(reduction_config, indent=2))
 
+    if force_recompute:
+        (fusion_dir / "oof_coverage_status.json").write_text(json.dumps({
+            "complete": False,
+            "reason": "recomputation requested or pipeline configuration changed",
+        }, indent=2), encoding="utf-8")
+
     if (not run_feature_selection and not force_recompute
             and _fusion_results_complete(fusion_dir, all_methods)):
         print(f"\n✅ Fusion results already complete at {fusion_dir}")
@@ -5292,10 +5586,9 @@ def run_leakage_safe_fusion(args):
     # ---- STEP 2: Splits ----
     print("\n[2/6] Setting up splits...")
     if getattr(args, 'splits_dir', None):
-        splits_dir = Path(args.splits_dir)
         print(f"  Using shared split cache: {splits_dir}")
     else:
-        splits_dir = out_dir / "splits"
+        print(f"  Using output split cache: {splits_dir}")
     split_mgr = SplitManager(splits_dir, args.task, args.train_frac,
                               args.val_frac, args.test_frac, args.seed,
                               n_folds=args.n_cv_folds)
@@ -5307,6 +5600,13 @@ def run_leakage_safe_fusion(args):
     print(f"  final splits: train={len(train_df)}, val={len(val_df)}, "
           f"test={len(test_df)}")
 
+    cv_df, fold_cache_dir = _cv_data_and_cache_dir(
+        splits_dir, train_df, val_df)
+    if test_df.empty:
+        print(f"  No final test set: outer CV covers train+validation "
+              f"({cv_df['speaker_id'].nunique()} speakers); folds cached in "
+              f"{fold_cache_dir}")
+
     if args.task == "regression":
         y_all = train_df["label"].values.astype(float)
         set_y_stats(float(np.mean(y_all)), float(np.std(y_all)))
@@ -5315,12 +5615,24 @@ def run_leakage_safe_fusion(args):
 
     # ---- STEP 3: Folds ----
     print("\n[3/6] Preparing outer folds...")
-    outer_folds = _load_or_create_outer_folds(splits_dir, train_df, args)
+    outer_folds = _load_or_create_outer_folds(fold_cache_dir, cv_df, args)
     if getattr(args, "use_tract", False):
-        outer_folds = [(_restore_rationale_column(fold_train, train_df),
-                        _restore_rationale_column(fold_val, train_df))
+        outer_folds = [(_restore_rationale_column(fold_train, cv_df),
+                        _restore_rationale_column(fold_val, cv_df))
                        for fold_train, fold_val in outer_folds]
     print(f"  Using {len(outer_folds)} outer fold(s)")
+    expected_oof_speakers = _expected_oof_speakers(outer_folds)
+
+    print("\n[0/6] Validating saved text/audio predictions...")
+    for method in ("text_only", "audio_only"):
+        info = _copy_precomputed_method(
+            out_dir, method, fusion_dir, expected_oof_speakers, args)
+        if info is not None:
+            precomputed[method] = info
+            print(f"  ✓ {method}: reusing complete folds from {info['source']}")
+        else:
+            print(f"  • {method}: no reusable complete predictions; "
+                  "will compute fresh")
 
     # ---- STEP 4: HPO (cached) ----
     print("\n[4/6] Checking hyperparameters...")
@@ -5415,6 +5727,8 @@ def run_leakage_safe_fusion(args):
 
         fold_dir = out_dir / f"fold_{fold_idx}"
         fold_dir.mkdir(parents=True, exist_ok=True)
+        question_roster_path, question_roster = _question_model_roster(
+            fold_dir, fold_train, fold_val, args, best_hparams)
 
         if getattr(args, "use_tract", False):
             q_scores = {q.upper(): 0.0 for q in args.questions}
@@ -5440,6 +5754,7 @@ def run_leakage_safe_fusion(args):
         if not train_emb_paths:
             print(f"  ❌ No questions trained in fold {fold_idx}, skipping")
             continue
+        _save_question_model_roster(question_roster_path, question_roster)
 
         try:
             train_ft, text_cols = build_feature_table(train_emb_paths, selected_qs)
@@ -5514,6 +5829,8 @@ def run_leakage_safe_fusion(args):
                                               expected_speaker_ids=val_ft.index)
             if pdf is not None:
                 pred_text_val = pdf['y_pred'].values.astype(float)
+                if args.task == "regression":
+                    pred_text_val = _normalize(pred_text_val)
                 pred_text_train = pred_text_val
                 if 'y_proba' in pdf.columns:
                     proba_text_val = pdf['y_proba'].values
@@ -5537,6 +5854,8 @@ def run_leakage_safe_fusion(args):
                                               expected_speaker_ids=val_ft.index)
             if pdf is not None:
                 pred_audio_val = pdf['y_pred'].values.astype(float)
+                if args.task == "regression":
+                    pred_audio_val = _normalize(pred_audio_val)
                 pred_audio_train = pred_audio_val
                 if 'y_proba' in pdf.columns:
                     proba_audio_val = pdf['y_proba'].values
@@ -5700,29 +6019,58 @@ def run_leakage_safe_fusion(args):
 
     # ---- Aggregate ONLY the computed methods ----
     print("\nAggregating fold results...")
+    incomplete_methods = []
     for method in methods_to_compute:
         if fold_records[method]:
             try:
                 _aggregate_and_save(method, fold_records[method],
-                                     fusion_dir, args, subgroup_ids)
+                                     fusion_dir, args, subgroup_ids,
+                                     expected_oof_speakers)
             except Exception as e:
                 print(f"  ⚠️ Aggregation failed for {method}: {e}")
                 traceback.print_exc()
+                incomplete_methods.append(method)
+        else:
+            print(f"  ⚠️ {method}: no fold predictions were produced; "
+                  "no aggregate file was written")
+            incomplete_methods.append(method)
+
+    (fusion_dir / "oof_coverage_status.json").write_text(json.dumps({
+        "complete": not incomplete_methods,
+        "expected_speakers": int(sum(
+            len(speakers) for speakers in expected_oof_speakers.values())),
+        "folds": len(expected_oof_speakers),
+        "incomplete_methods": incomplete_methods,
+    }, indent=2), encoding="utf-8")
 
     if run_feature_selection:
         print("\nAggregating voted feature-selection fusion experiment...")
         variant_dir = selection_root / f"voted_top{int(selection_top_n)}"
         variant_fusion_dir = (variant_dir / "fusion_results"
                               / "leakage_safe_5fold")
+        variant_fusion_dir.mkdir(parents=True, exist_ok=True)
+        variant_incomplete_methods = []
         for method in all_methods:
             records = feature_selection_records.get(method, [])
             if records:
                 try:
                     _aggregate_and_save(method, records, variant_fusion_dir,
-                                         args, subgroup_ids)
+                                         args, subgroup_ids,
+                                         expected_oof_speakers)
                 except Exception as exc:
                     print(f"  ⚠️ voted feature-selection/{method} aggregation failed: {exc}")
                     traceback.print_exc()
+                    variant_incomplete_methods.append(method)
+            else:
+                variant_incomplete_methods.append(method)
+
+        (variant_fusion_dir / "oof_coverage_status.json").write_text(json.dumps({
+            "complete": not variant_incomplete_methods,
+            "expected_speakers": int(sum(
+                len(speakers) for speakers in expected_oof_speakers.values())),
+            "folds": len(expected_oof_speakers),
+            "incomplete_methods": variant_incomplete_methods,
+        }, indent=2), encoding="utf-8")
 
         summary = pd.DataFrame([
             {"feature": feature, "selected_in_folds": count,
@@ -5743,25 +6091,32 @@ def run_leakage_safe_fusion(args):
             "fusions": all_methods,
         }, indent=2))
 
-        variant_args = argparse.Namespace(**vars(args))
-        variant_args.output_dir = str(variant_dir)
-        meta_result_fs = run_meta_fusion(variant_dir, variant_args)
-        if meta_result_fs is None:
-            print("  ⚠️ Voted feature selection: no meta-fusion results produced")
+        if variant_incomplete_methods:
+            print("  ⚠️ Voted feature-selection OOF is incomplete for "
+                  f"{variant_incomplete_methods}; meta-fusion skipped.")
         else:
-            print(f"  ✓ Voted feature selection: fusion and meta-fusion saved under "
-                  f"{variant_dir}")
+            variant_args = argparse.Namespace(**vars(args))
+            variant_args.output_dir = str(variant_dir)
+            meta_result_fs = run_meta_fusion(variant_dir, variant_args)
+            if meta_result_fs is None:
+                print("  ⚠️ Voted feature selection: no meta-fusion results produced")
+            else:
+                print(f"  ✓ Voted feature selection: fusion and meta-fusion saved under "
+                      f"{variant_dir}")
 
-    print("\n✓ text_only / audio_only aggregate_metrics are the COPIED "
-          "source values (untouched).")
-
-    print("\nRunning meta-fusion across all methods...")
-    meta_result = run_meta_fusion(out_dir, args)
-    if meta_result is None:
-        print("  ⚠️ Meta-fusion skipped: no usable fold predictions were produced")
+    if incomplete_methods:
+        print("\n⚠️ OOF coverage is incomplete for "
+              f"{incomplete_methods}; meta-fusion skipped to avoid consuming "
+              "stale or partial predictions.")
         meta_metrics = {}
     else:
-        meta_metrics = meta_result[0]
+        print("\nRunning meta-fusion across complete OOF predictions...")
+        meta_result = run_meta_fusion(out_dir, args)
+        if meta_result is None:
+            print("  ⚠️ Meta-fusion skipped: no usable fold predictions were produced")
+            meta_metrics = {}
+        else:
+            meta_metrics = meta_result[0]
 
     print("\n" + "=" * 60)
     print("✅ PIPELINE COMPLETE")
@@ -5819,7 +6174,7 @@ def _fit_modality_estimator(X_train, y_train, args):
     y_fit = y_train
     if is_regression and not use_original_y and _Y_STATS["normalized"]:
         y_fit = _normalize(y_train)
-    model = make_meta_model(args)
+    model = _make_modality_estimator(args)
     model.fit(X_train, y_fit)
     pred = np.asarray(model.predict(X_train)).reshape(-1)
     if is_regression and use_original_y and _Y_STATS["normalized"]:
@@ -5831,6 +6186,17 @@ def _fit_modality_estimator(X_train, y_train, args):
         except Exception as exc:
             print(f"  Warning: predict_proba failed: {exc}")
     return model, pred, proba
+
+
+def _make_modality_estimator(args):
+    """Scale regression features using statistics fit on the training fold."""
+    estimator = make_meta_model(args)
+    if args.task != "regression":
+        return estimator
+    return Pipeline([
+        ("feature_scaler", StandardScaler()),
+        ("estimator", estimator),
+    ])
 
 
 def _predict_modality_estimator(model, X, args):
@@ -5961,6 +6327,9 @@ def _modality_model_signature(args, modality, feature_cols, questions=None):
         "feature_columns": list(feature_cols),
         "questions": list(questions or []),
         "regression_mode": args.regression_mode,
+        "regression_feature_scaling": (
+            "standard_scaler_train_fold_v1" if args.task == "regression" else None
+        ),
         "min_score": args.min_score,
         "max_score": args.max_score,
         "logreg_C": args.logreg_C,
@@ -5985,7 +6354,6 @@ def _modality_model_signature(args, modality, feature_cols, questions=None):
             "embedding_layer": args.embedding_layer,
             "embedding_pooling": args.embedding_pooling,
             "frozen_text": bool(args.frozen_text),
-            "force_embeddings": bool(args.force_embeddings),
             "max_length": args.max_length,
             "batch_size": args.batch_size,
             "epochs": args.epochs,
@@ -6061,19 +6429,41 @@ def _load_common_split_data(args, output_dir):
         args.test_frac, args.seed, n_folds=args.n_cv_folds,
     )
     train_df, val_df, test_df = split_mgr.get_final_splits(df)
-    outer_folds = _load_or_create_outer_folds(splits_dir, train_df, args)
+    cv_df, fold_cache_dir = _cv_data_and_cache_dir(
+        splits_dir, train_df, val_df)
+    outer_folds = _load_or_create_outer_folds(fold_cache_dir, cv_df, args)
     return df, metadata, splits_dir, train_df, val_df, test_df, outer_folds
 
 
 def _save_modality_outputs(output_dir, predictions, fold_metrics, args,
-                           subgroup_ids=None):
+                           subgroup_ids=None,
+                           expected_speakers_by_fold=None):
     predictions = pd.concat(predictions, ignore_index=True)
+    if expected_speakers_by_fold is not None:
+        try:
+            _validate_oof_coverage(
+                predictions, expected_speakers_by_fold,
+                f"{output_dir.name} aggregation")
+        except Exception as exc:
+            (output_dir / "oof_coverage_status.json").write_text(json.dumps({
+                "complete": False,
+                "error": str(exc),
+            }, indent=2), encoding="utf-8")
+            raise
     predictions.to_csv(output_dir / "oof_predictions.csv", index=False)
     predictions.to_csv(output_dir / "predictions.csv", index=False)
     pd.DataFrame(fold_metrics).to_csv(output_dir / "fold_metrics.csv", index=False)
     aggregate = _compute_stratified_metrics(predictions, args, subgroup_ids)
     (output_dir / "aggregate_metrics.json").write_text(
         json.dumps(convert_to_serializable(aggregate), indent=2), encoding="utf-8")
+    if expected_speakers_by_fold is not None:
+        (output_dir / "oof_coverage_status.json").write_text(json.dumps({
+            "complete": True,
+            "expected_speakers": int(sum(
+                len(speakers) for speakers in expected_speakers_by_fold.values())),
+            "prediction_rows": int(len(predictions)),
+            "folds": len(expected_speakers_by_fold),
+        }, indent=2), encoding="utf-8")
     return aggregate
 
 
@@ -6121,16 +6511,27 @@ def run_audio_only_baseline(args) -> Path:
     (output_dir / "audio_only_config.json").write_text(json.dumps({
         "task": args.task,
         "target_column": args.target_column,
+        "input_files": _input_file_fingerprints({
+            "asr_file": args.asr_file,
+            "demo_file": args.demo_file,
+            "audio_features_file": args.audio_features_file,
+        }),
         "audio_features_file": str(args.audio_features_file),
         "splits_dir": str(splits_dir),
         "n_speakers": int(len(dataset)),
         "feature_columns": feature_cols,
         "audio_top_k": getattr(args, "audio_top_k", None),
         "meta_model": args.meta_model,
+        "regression_mode": args.regression_mode,
+        "regression_feature_scaling": (
+            "fold_train_standard_scaler_v1" if args.task == "regression" else None
+        ),
         "seed": args.seed,
         "n_cv_folds": args.n_cv_folds,
         "ensemble": bool(args.use_ensemble),
         "ensemble_models": list(args.ensemble_models),
+        "ensemble_weights": args.ensemble_weights,
+        "ensemble_voting": args.ensemble_voting,
         "hpo": False,
         "text_model": False,
         "fusion": False,
@@ -6242,7 +6643,8 @@ def run_audio_only_baseline(args) -> Path:
         except Exception as exc:
             print(f"  ⚠️ Could not load subgroup IDs for audio-only metrics: {exc}")
     aggregate = _save_modality_outputs(
-        output_dir, oof_parts, fold_metrics, args, subgroup_ids)
+        output_dir, oof_parts, fold_metrics, args, subgroup_ids,
+        _expected_oof_speakers(outer_folds))
 
     trainval_ids = set(train_df["speaker_id"].astype(str)) | set(
         val_df["speaker_id"].astype(str))
@@ -6555,6 +6957,10 @@ def run_text_only_baseline(args) -> Path:
     (output_dir / "text_only_config.json").write_text(json.dumps({
         "task": args.task,
         "target_column": args.target_column,
+        "input_files": _input_file_fingerprints({
+            "asr_file": args.asr_file,
+            "demo_file": args.demo_file,
+        }),
         "model_name": args.model_name,
         "questions": requested_questions,
         "top_k_questions": args.top_k,
@@ -6564,8 +6970,14 @@ def run_text_only_baseline(args) -> Path:
         "frozen_text": bool(getattr(args, "frozen_text", False)),
         "ensemble": bool(args.use_ensemble),
         "ensemble_models": list(args.ensemble_models),
+        "ensemble_weights": args.ensemble_weights,
+        "ensemble_voting": args.ensemble_voting,
         "embedding_reduction": args.embedding_reduction,
         "meta_model": args.meta_model,
+        "regression_mode": args.regression_mode,
+        "regression_feature_scaling": (
+            "fold_train_standard_scaler_v1" if args.task == "regression" else None
+        ),
         "learning_rate": args.learning_rate,
         "epochs": args.epochs or 3,
         "seed": args.seed,
@@ -6582,6 +6994,8 @@ def run_text_only_baseline(args) -> Path:
               f"val={fold_val['speaker_id'].nunique()} speakers")
         fold_dir = root_output / f"fold_{fold_idx}"
         fold_dir.mkdir(parents=True, exist_ok=True)
+        question_roster_path, question_roster = _question_model_roster(
+            fold_dir, fold_train, fold_val, args)
         selected_questions, question_scores = _choose_text_questions(
             fold_train, metadata, args, requested_questions, fold_dir)
         question_selection[str(fold_idx)] = {
@@ -6595,6 +7009,7 @@ def run_text_only_baseline(args) -> Path:
             fold_train, fold_val, fold_val.iloc[0:0].copy(), metadata,
             args, selected_questions, fold_dir,
         )
+        _save_question_model_roster(question_roster_path, question_roster)
         train_table, val_table, text_cols, reducers = _prepare_embedding_matrices(
             train_raw, val_raw, fold_train, fold_val, feature_cols, args,
             output_dir / "feature_selection" / f"fold_{fold_idx}",
@@ -6655,7 +7070,8 @@ def run_text_only_baseline(args) -> Path:
         except Exception as exc:
             print(f"  ⚠️ Could not load subgroup IDs for text-only metrics: {exc}")
     aggregate = _save_modality_outputs(
-        output_dir, fold_predictions, fold_metrics, args, subgroup_ids)
+        output_dir, fold_predictions, fold_metrics, args, subgroup_ids,
+        _expected_oof_speakers(outer_folds))
     (output_dir / "question_selection.json").write_text(
         json.dumps(question_selection, indent=2), encoding="utf-8")
 
@@ -6663,6 +7079,8 @@ def run_text_only_baseline(args) -> Path:
     # stopping; final-test transcripts are embedded only after training.
     final_dir = root_output / "final_text_model"
     final_dir.mkdir(parents=True, exist_ok=True)
+    final_roster_path, final_roster = _question_model_roster(
+        final_dir, train_df, val_df, args)
     final_questions, final_scores = _choose_text_questions(
         train_df, metadata, args, requested_questions, final_dir)
     (output_dir / "final_selected_questions.json").write_text(json.dumps({
@@ -6676,6 +7094,7 @@ def run_text_only_baseline(args) -> Path:
             final_dir, include_test=True,
         )
     )
+    _save_question_model_roster(final_roster_path, final_roster)
     train_table = _align_embedding_table(train_raw, train_df, feature_cols)
     val_table = _align_embedding_table(val_raw, val_df, feature_cols)
     test_table = _align_embedding_table(test_raw, test_df, feature_cols)
