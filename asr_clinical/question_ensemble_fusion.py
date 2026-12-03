@@ -1594,6 +1594,7 @@ def score_meta_model(model, x, y, task, threshold=0.5,
             "macro_f1": f1_score(y, pred, average="macro", zero_division=0),
             "weighted_f1": f1_score(y, pred, average="weighted", zero_division=0),
             "balanced_accuracy": balanced_accuracy_score(y, pred),
+            "accuracy": accuracy_score(y, pred),
             "classification_report": classification_report(
                 y, pred, output_dict=True, zero_division=0),
             "confusion_matrix": confusion_matrix(y, pred).tolist(),
@@ -1612,16 +1613,9 @@ def score_meta_model(model, x, y, task, threshold=0.5,
                                  / (metrics["precision"] + metrics["sensitivity"]))
             else:
                 metrics["f1"] = 0.0
-            if proba is not None:
-                try:
-                    if proba.shape[1] == 2:
-                        metrics["roc_auc"] = roc_auc_score(y, proba[:, 1])
-                    else:
-                        metrics["roc_auc_ovr"] = roc_auc_score(
-                            y, proba, multi_class='ovr', average='macro')
-                except Exception as e:
-                    print(f"  ⚠️ ROC-AUC failed: {e}")
-                    metrics["roc_auc"] = 0.0
+        if proba is not None:
+            classes = getattr(model, "classes_", None) if model is not None else None
+            metrics.update(_classification_auc_metrics(y, proba, classes))
         return metrics
     else:
         y_arr = np.asarray(y, dtype=float)
@@ -1634,6 +1628,200 @@ def score_meta_model(model, x, y, task, threshold=0.5,
             "mae":  float(mean_absolute_error(y_eval, p_eval)),
             "r2":   float(r2_score(y_eval, p_eval)),
         }
+
+
+def _classification_auc_metrics(y_true, probabilities, class_labels=None):
+    """Return binary ROC-AUC or macro one-vs-rest AUC when probabilities exist."""
+    y_true = np.asarray(y_true).astype(int).ravel()
+    probs = np.asarray(probabilities, dtype=float)
+    labels = (np.asarray(class_labels).astype(int).ravel()
+              if class_labels is not None else np.unique(y_true))
+    if y_true.size == 0 or probs.size == 0 or len(np.unique(y_true)) < 2:
+        return {}
+    if probs.ndim == 1:
+        if len(labels) != 2 or len(probs) != len(y_true):
+            return {}
+        try:
+            auc = float(roc_auc_score(y_true == labels[-1], probs))
+            return {"roc_auc": auc}
+        except ValueError:
+            return {}
+    if probs.ndim != 2 or probs.shape[0] != len(y_true):
+        return {}
+    if len(labels) != probs.shape[1]:
+        labels = np.unique(y_true)
+    if len(labels) != probs.shape[1]:
+        return {}
+    if len(labels) > 2 and not np.array_equal(np.unique(y_true), labels):
+        return {}
+    try:
+        if len(labels) == 2:
+            positive_col = int(np.flatnonzero(labels == labels[-1])[0])
+            auc = float(roc_auc_score(
+                y_true == labels[-1], probs[:, positive_col]))
+            return {"roc_auc": auc}
+        auc = float(roc_auc_score(
+            y_true, probs, labels=labels, multi_class="ovr", average="macro"))
+        return {"roc_auc": auc, "roc_auc_ovr": auc}
+    except (ValueError, IndexError):
+        return {}
+
+
+def _classification_auc_from_frame(predictions):
+    if predictions is None or predictions.empty or "y_true" not in predictions:
+        return {}
+    y_true = predictions["y_true"].to_numpy(dtype=int)
+    probability_columns = []
+    class_labels = []
+    for column in predictions.columns:
+        match = re.fullmatch(r"y_proba_class(-?\d+)", str(column))
+        if match:
+            class_labels.append(int(match.group(1)))
+            probability_columns.append(column)
+    if probability_columns:
+        order = np.argsort(class_labels)
+        labels = np.asarray(class_labels)[order]
+        probs = predictions[[probability_columns[i] for i in order]].to_numpy(float)
+        return _classification_auc_metrics(y_true, probs, labels)
+    if "y_proba" in predictions:
+        return _classification_auc_metrics(y_true,
+                                           predictions["y_proba"].to_numpy(float))
+    return {}
+
+
+def _prediction_metric_values(predictions, task, class_labels=None):
+    if predictions is None or predictions.empty:
+        return {}
+    y_true = predictions["y_true"].to_numpy()
+    y_pred = predictions["y_pred"].to_numpy()
+    if task == "regression":
+        y_true = y_true.astype(float)
+        y_pred = y_pred.astype(float)
+        return {
+            "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
+            "mae": float(mean_absolute_error(y_true, y_pred)),
+            "r2": float(r2_score(y_true, y_pred)),
+        }
+
+    y_true, y_pred = y_true.astype(int), y_pred.astype(int)
+    labels = (np.asarray(class_labels, dtype=int) if class_labels is not None
+              else np.unique(np.concatenate([y_true, y_pred])))
+    metrics = {
+        "macro_f1": float(f1_score(y_true, y_pred, labels=labels,
+                                   average="macro", zero_division=0)),
+        "weighted_f1": float(f1_score(y_true, y_pred, labels=labels,
+                                      average="weighted", zero_division=0)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, y_pred)),
+        "accuracy": float(np.mean(y_true == y_pred)),
+    }
+    if len(labels) == 2:
+        tn, fp, fn, tp = confusion_matrix(y_true, y_pred, labels=labels).ravel()
+        metrics["sensitivity"] = float(tp / (tp + fn)) if tp + fn else 0.0
+        metrics["specificity"] = float(tn / (tn + fp)) if tn + fp else 0.0
+        metrics["precision"] = float(tp / (tp + fp)) if tp + fp else 0.0
+    metrics.update(_classification_auc_from_frame(predictions))
+    return metrics
+
+
+def _normalized_subgroup_mask(predictions, subgroup_ids):
+    subgroup_keys = {str(value).strip().casefold() for value in subgroup_ids}
+    return _speaker_key(predictions["speaker_id"]).isin(subgroup_keys)
+
+
+def _confidence_interval_rows(predictions, args, subgroup_ids=None):
+    """Percentile bootstrap CIs from participant-clustered OOF predictions."""
+    task = args.task
+    repeats = int(getattr(args, "confidence_bootstrap_repeats", 1000))
+    level = float(getattr(args, "confidence_level", 0.95))
+    if repeats < 1:
+        raise ValueError("confidence_bootstrap_repeats must be >= 1")
+    if not 0.0 < level < 1.0:
+        raise ValueError("confidence_level must be between 0 and 1")
+
+    all_classes = (np.sort(predictions["y_true"].dropna().astype(int).unique())
+                   if task == "classification" else None)
+    groups = [("All", predictions)]
+    if subgroup_ids is not None:
+        dys_mask = _normalized_subgroup_mask(predictions, subgroup_ids)
+        groups.extend([("Dys", predictions.loc[dys_mask].copy()),
+                       ("Typ", predictions.loc[~dys_mask].copy())])
+    if task == "classification":
+        metric_names = ["macro_f1", "weighted_f1", "balanced_accuracy",
+                        "accuracy", "roc_auc"]
+        if all_classes is not None and len(all_classes) == 2:
+            metric_names.extend(["sensitivity", "specificity", "precision"])
+    else:
+        metric_names = ["rmse", "mae", "r2"]
+    seed = int(getattr(args, "seed", 42))
+    rows = []
+
+    for group_index, (group_name, group) in enumerate(groups):
+        group_classes = None
+        if task == "classification" and not group.empty:
+            group_classes = np.unique(np.concatenate([
+                group["y_true"].to_numpy(dtype=int),
+                group["y_pred"].to_numpy(dtype=int),
+            ]))
+        metric_values = _prediction_metric_values(group, task, group_classes)
+        if "roc_auc_ovr" in metric_values:
+            metric_values["roc_auc"] = metric_values["roc_auc_ovr"]
+        n_speakers = (int(_speaker_key(group["speaker_id"]).nunique())
+                      if "speaker_id" in group else int(len(group)))
+        rng = np.random.default_rng(seed + group_index * 1009)
+        if n_speakers:
+            if "speaker_id" in group:
+                keys = _speaker_key(group["speaker_id"]).to_numpy()
+                unique_keys = pd.unique(keys)
+                row_indices = [np.flatnonzero(keys == key) for key in unique_keys]
+            else:
+                unique_keys = np.arange(len(group))
+                row_indices = [np.asarray([i]) for i in unique_keys]
+        else:
+            unique_keys, row_indices = [], []
+
+        samples = {metric: [] for metric in metric_names}
+        if len(unique_keys) >= 2:
+            for _ in range(repeats):
+                draw = rng.integers(0, len(unique_keys), size=len(unique_keys))
+                sampled_rows = np.concatenate([row_indices[i] for i in draw])
+                bootstrap = group.iloc[sampled_rows]
+                values = _prediction_metric_values(bootstrap, task, group_classes)
+                if "roc_auc_ovr" in values:
+                    values["roc_auc"] = values["roc_auc_ovr"]
+                for metric in metric_names:
+                    value = values.get(metric)
+                    if value is not None and np.isfinite(value):
+                        samples[metric].append(float(value))
+
+        alpha = (1.0 - level) / 2.0
+        for metric in metric_names:
+            estimate = metric_values.get(metric, np.nan)
+            values = np.asarray(samples[metric], dtype=float)
+            lower = float(np.quantile(values, alpha)) if values.size else np.nan
+            upper = float(np.quantile(values, 1.0 - alpha)) if values.size else np.nan
+            rows.append({
+                "subgroup": group_name,
+                "metric": metric,
+                "estimate": float(estimate) if np.isfinite(estimate) else np.nan,
+                "ci_lower": lower,
+                "ci_upper": upper,
+                "ci_level": level,
+                "ci_method": "speaker_cluster_percentile_bootstrap",
+                "n_speakers": n_speakers,
+                "bootstrap_repeats": repeats,
+                "valid_repeats": int(values.size),
+            })
+    return pd.DataFrame(rows)
+
+
+def _write_confidence_csv(predictions, output_dir, stem, args,
+                          subgroup_ids=None):
+    confidence = _confidence_interval_rows(predictions, args, subgroup_ids)
+    output_path = Path(output_dir) / f"{stem}-confidence.csv"
+    confidence.to_csv(output_path, index=False)
+    level = float(getattr(args, "confidence_level", 0.95))
+    print(f"  ✓ {level:.0%} bootstrap confidence intervals saved to {output_path}")
+    return output_path
 
 
 def primary_score(metrics: dict, task: str) -> float:
@@ -1664,37 +1852,36 @@ def compute_subgroup_metrics(df, args, subgroup_ids=None):
             None, y_pred, y_true, args.task,
             y_scale="original", pred_scale="original",
         )
-        if args.task == "classification" and "y_proba" in sub.columns:
-            try:
-                probs = sub["y_proba"].to_numpy()
-                if len(probs) == len(y_true):
-                    probs = np.clip(probs, 0, 1)
-                    if len(np.unique(y_true)) == 2:
-                        metrics["roc_auc"] = float(roc_auc_score(y_true, probs))
-                    else:
-                        metrics["roc_auc_ovr"] = float(roc_auc_score(
-                            y_true, probs, multi_class='ovr', average='macro'))
-                else:
-                    print(f"  ⚠️ ROC-AUC skipped: inconsistent lengths "
-                          f"({len(probs)} vs {len(y_true)})")
-            except Exception as e:
-                print(f"  ⚠️ ROC-AUC failed: {e}")
+        if args.task == "classification":
+            metrics.update(_classification_auc_from_frame(sub))
         return metrics
 
     results = {"all": _metrics(df)}
     if subgroup_ids is not None:
-        sub_mask = df["speaker_id"].isin(subgroup_ids)
+        sub_mask = _normalized_subgroup_mask(df, subgroup_ids)
         results["subgroup"] = _metrics(df[sub_mask])
         results["non_subgroup"] = _metrics(df[~sub_mask])
     else:
         results["subgroup"] = None
         results["non_subgroup"] = None
+    results["Dys"] = results["subgroup"]
+    results["Typ"] = results["non_subgroup"]
     return results
 
 
 # =======================================================================
 #  SPLIT MANAGEMENT
 # =======================================================================
+
+def _speaker_id_split_frame(df: pd.DataFrame) -> pd.DataFrame:
+    """Persist only the unique speaker roster; split files are assignment lists."""
+    if "speaker_id" not in df.columns:
+        raise ValueError("Cannot write speaker split without speaker_id")
+    ids = df[["speaker_id"]].drop_duplicates().copy()
+    ids["_speaker_sort_key"] = _speaker_key(ids["speaker_id"])
+    ids = ids.sort_values("_speaker_sort_key", kind="mergesort")
+    return ids[["speaker_id"]].reset_index(drop=True)
+
 
 class SplitManager:
     def __init__(self, splits_dir: Path, task: str, train_frac: float,
@@ -1706,6 +1893,7 @@ class SplitManager:
         self.test_frac = test_frac
         self.seed = seed
         self.n_folds = n_folds
+        self._external_fold_cache = False
         self.splits_dir.mkdir(parents=True, exist_ok=True)
         self._validate_or_cleanup_splits()
 
@@ -1722,11 +1910,25 @@ class SplitManager:
 
         has_outer_folds = any(self.splits_dir.glob("fold*_*.csv"))
         if has_outer_folds and not all(existing_final):
-            raise ValueError(
-                f"Outer fold files exist in {self.splits_dir} without a final "
-                "split cache. Use the same pipeline-created splits directory "
-                "or choose a new empty directory."
-            )
+            train_indices = set()
+            val_indices = set()
+            for path in self.splits_dir.glob("fold*_train.csv"):
+                match = re.fullmatch(r"fold(\d+)_train\.csv", path.name)
+                if match:
+                    train_indices.add(int(match.group(1)))
+            for path in self.splits_dir.glob("fold*_val.csv"):
+                match = re.fullmatch(r"fold(\d+)_val\.csv", path.name)
+                if match:
+                    val_indices.add(int(match.group(1)))
+            expected = set(range(self.n_folds))
+            if train_indices != expected or val_indices != expected:
+                raise ValueError(
+                    f"Incomplete external fold cache in {self.splits_dir}; "
+                    f"expected fold indices {sorted(expected)} for both train "
+                    f"and val, found train={sorted(train_indices)}, "
+                    f"val={sorted(val_indices)}. Refusing to regenerate folds."
+                )
+            self._external_fold_cache = True
 
     def get_final_splits(self, df: pd.DataFrame):
         train_path = self.splits_dir / "final_train.csv"
@@ -1769,15 +1971,17 @@ class SplitManager:
                 for keys in cached_sets
             )
             return hydrated
+        if self._external_fold_cache:
+            return self._final_splits_from_fold_cache(df)
         if self.test_frac == 0:
             rel_val_frac = self.val_frac / (self.train_frac + self.val_frac)
             train_idx, val_idx = self._speaker_split(df, rel_val_frac, self.seed)
             train_df = df.iloc[train_idx].reset_index(drop=True)
             val_df = df.iloc[val_idx].reset_index(drop=True)
             test_df = pd.DataFrame()
-            train_df.to_csv(train_path, index=False)
-            val_df.to_csv(val_path, index=False)
-            pd.DataFrame(columns=df.columns).to_csv(test_path, index=False)
+            _speaker_id_split_frame(train_df).to_csv(train_path, index=False)
+            _speaker_id_split_frame(val_df).to_csv(val_path, index=False)
+            pd.DataFrame(columns=["speaker_id"]).to_csv(test_path, index=False)
             return train_df, val_df, test_df
         trainval_idx, test_idx = self._speaker_split(df, self.test_frac,
                                                       self.seed)
@@ -1790,7 +1994,84 @@ class SplitManager:
         val_df = trainval_df.iloc[val_idx].reset_index(drop=True)
         for df_out, path in zip([train_df, val_df, test_df],
                                 [train_path, val_path, test_path]):
-            df_out.to_csv(path, index=False)
+            _speaker_id_split_frame(df_out).to_csv(path, index=False)
+        return train_df, val_df, test_df
+
+    def _final_splits_from_fold_cache(self, df: pd.DataFrame):
+        """Import direct fold files, inferring any omitted speakers as final test."""
+        if "speaker_id" not in df.columns:
+            raise ValueError("Current data has no speaker_id column")
+        normalize = lambda values: values.astype(str).str.strip().str.casefold()
+        current_keys = normalize(df["speaker_id"])
+        current_speakers = set(current_keys)
+        fold_roster = None
+        val_seen = []
+
+        for fold_idx in range(self.n_folds):
+            train_path = self.splits_dir / f"fold{fold_idx}_train.csv"
+            val_path = self.splits_dir / f"fold{fold_idx}_val.csv"
+            try:
+                train_frame = pd.read_csv(train_path, usecols=["speaker_id"],
+                                          dtype={"speaker_id": str})
+                val_frame = pd.read_csv(val_path, usecols=["speaker_id"],
+                                        dtype={"speaker_id": str})
+            except ValueError as exc:
+                raise ValueError(
+                    f"External fold {fold_idx} must have a speaker_id column "
+                    "in both train and val files."
+                ) from exc
+            train_keys = set(normalize(train_frame["speaker_id"]))
+            val_keys = set(normalize(val_frame["speaker_id"]))
+            if not train_keys or not val_keys:
+                raise ValueError(f"External fold {fold_idx} has an empty partition")
+            if train_keys & val_keys:
+                raise ValueError(
+                    f"Speaker leakage in external fold {fold_idx}: "
+                    f"{sorted(train_keys & val_keys)[:8]}"
+                )
+            roster = train_keys | val_keys
+            if fold_roster is None:
+                fold_roster = roster
+            elif roster != fold_roster:
+                raise ValueError(
+                    f"External fold {fold_idx} has a different speaker roster "
+                    "from the other folds."
+                )
+            val_seen.extend(val_keys)
+
+        if fold_roster is None:
+            raise ValueError("No speakers found in external fold files")
+        if len(val_seen) != len(set(val_seen)) or set(val_seen) != fold_roster:
+            raise ValueError(
+                "External validation folds must assign each CV speaker to "
+                "exactly one fold."
+            )
+        unknown = fold_roster - current_speakers
+        if unknown:
+            raise ValueError(
+                "External folds reference speakers absent from current merged "
+                f"data: {sorted(unknown)[:8]}"
+            )
+
+        test_speakers = current_speakers - fold_roster
+        if test_speakers and self.test_frac == 0:
+            print(
+                f"  ⚠️ External folds leave {len(test_speakers)} speaker(s) "
+                "outside CV; preserving them as final test despite "
+                "--test-frac 0."
+            )
+        train_df = df.loc[current_keys.isin(fold_roster)].copy().reset_index(drop=True)
+        val_df = df.iloc[0:0].copy()
+        test_df = df.loc[current_keys.isin(test_speakers)].copy().reset_index(drop=True)
+        for part, name in ((train_df, "train"), (val_df, "val"),
+                           (test_df, "test")):
+            _speaker_id_split_frame(part).to_csv(
+                self.splits_dir / f"final_{name}.csv", index=False
+            )
+        print(
+            f"  ✓ Imported external speaker folds: CV={len(fold_roster)}, "
+            f"final_test={len(test_speakers)} speakers"
+        )
         return train_df, val_df, test_df
 
     def get_fold_splits(self, train_df: pd.DataFrame, test_df: pd.DataFrame):
@@ -1810,7 +2091,15 @@ class SplitManager:
             test_copy_path = self.splits_dir / f"fold{fold_idx}_test.csv"
             if not test_copy_path.exists() and not test_df.empty:
                 test_df.to_csv(test_copy_path, index=False)
-            folds.append((pd.read_csv(train_path), pd.read_csv(val_path)))
+            cached_train = pd.read_csv(train_path)
+            cached_val = pd.read_csv(val_path)
+            if set(cached_train.columns) == {"speaker_id"}:
+                train_ids = set(_speaker_key(cached_train["speaker_id"]))
+                val_ids = set(_speaker_key(cached_val["speaker_id"]))
+                keys = _speaker_key(train_df["speaker_id"])
+                cached_train = train_df.loc[keys.isin(train_ids)].copy().reset_index(drop=True)
+                cached_val = train_df.loc[keys.isin(val_ids)].copy().reset_index(drop=True)
+            folds.append((cached_train, cached_val))
         return folds
 
     def _create_fold_splits(self, train_df: pd.DataFrame,
@@ -1821,6 +2110,10 @@ class SplitManager:
                 raise ValueError(f"Required column '{col}' not found in training data.")
         speakers = train_df.groupby("speaker_id")["label"].first().reset_index()
         speakers.columns = ["speaker_id", "label"]
+        speakers["_speaker_sort_key"] = _speaker_key(speakers["speaker_id"])
+        speakers = speakers.sort_values(
+            "_speaker_sort_key", kind="mergesort"
+        ).drop(columns="_speaker_sort_key").reset_index(drop=True)
         if self.task == "classification":
             kf = StratifiedKFold(n_splits=self.n_folds, shuffle=True,
                                   random_state=self.seed)
@@ -1835,10 +2128,12 @@ class SplitManager:
             val_speakers = speakers.iloc[va_i]["speaker_id"].values
             fold_train = train_df[train_df["speaker_id"].isin(train_speakers)].reset_index(drop=True)
             fold_val = train_df[train_df["speaker_id"].isin(val_speakers)].reset_index(drop=True)
-            fold_train.to_csv(self.splits_dir / f"fold{fold_idx}_train.csv",
-                              index=False)
-            fold_val.to_csv(self.splits_dir / f"fold{fold_idx}_val.csv",
-                            index=False)
+            _speaker_id_split_frame(fold_train).to_csv(
+                self.splits_dir / f"fold{fold_idx}_train.csv", index=False
+            )
+            _speaker_id_split_frame(fold_val).to_csv(
+                self.splits_dir / f"fold{fold_idx}_val.csv", index=False
+            )
             if not test_df.empty:
                 test_df.to_csv(self.splits_dir / f"fold{fold_idx}_test.csv",
                                index=False)
@@ -1857,6 +2152,12 @@ class SplitManager:
         df_work["label"] = label_col
         speaker_labels = df_work.groupby("speaker_id")["label"].first().reset_index()
         speaker_labels.columns = ["speaker_id", "label"]
+        speaker_labels["_speaker_sort_key"] = _speaker_key(
+            speaker_labels["speaker_id"]
+        )
+        speaker_labels = speaker_labels.sort_values(
+            "_speaker_sort_key", kind="mergesort"
+        ).drop(columns="_speaker_sort_key").reset_index(drop=True)
         if self.task == "classification":
             splitter = StratifiedShuffleSplit(n_splits=1, test_size=test_size,
                                                random_state=seed)
@@ -2736,6 +3037,10 @@ def make_outer_folds(df: pd.DataFrame, args):
     """Create speaker-level outer folds."""
     speakers = df.groupby("speaker_id")["label"].first().reset_index()
     speakers.columns = ["speaker_id", "label"]
+    speakers["_speaker_sort_key"] = _speaker_key(speakers["speaker_id"])
+    speakers = speakers.sort_values(
+        "_speaker_sort_key", kind="mergesort"
+    ).drop(columns="_speaker_sort_key").reset_index(drop=True)
     if args.task == "classification":
         splitter = StratifiedKFold(n_splits=args.n_cv_folds, shuffle=True,
                                     random_state=args.seed)
@@ -4080,27 +4385,20 @@ def _compute_stratified_metrics(
         )
         m["n"] = int(len(sub))
 
-        if args.task == "classification" and "y_proba" in sub.columns:
-            try:
-                p = sub["y_proba"].to_numpy()
-                if len(p) == len(y_t):
-                    if len(np.unique(y_t)) == 2:
-                        m["roc_auc"] = float(roc_auc_score(y_t, p))
-                    else:
-                        m["roc_auc_ovr"] = float(
-                            roc_auc_score(y_t, p, multi_class="ovr",
-                                           average="macro"))
-            except Exception as e:
-                print(f"    ⚠️ roc_auc failed: {e}")
+        if args.task == "classification":
+            m.update(_classification_auc_from_frame(sub))
         return m
 
     out["all"] = _metrics(df)
 
     if (subgroup_ids is not None and df is not None and not df.empty
             and "speaker_id" in df.columns):
-        mask = df["speaker_id"].isin(subgroup_ids)
+        mask = _normalized_subgroup_mask(df, subgroup_ids)
         out["subgroup"] = _metrics(df[mask])
         out["non_subgroup"] = _metrics(df[~mask])
+
+    out["Dys"] = out["subgroup"]
+    out["Typ"] = out["non_subgroup"]
 
     return out
 
@@ -4158,6 +4456,7 @@ def _write_meta_strategy_outputs(
     metrics_struct = _compute_stratified_metrics(df_out, args, subgroup_ids)
     with open(meta_dir / f'{strategy_name}_aggregate_metrics.json', 'w') as f:
         json.dump(convert_to_serializable(metrics_struct), f, indent=2)
+    _write_confidence_csv(df_out, meta_dir, strategy_name, args, subgroup_ids)
 
     print(f"  ✓ {strategy_name}: "
           f"all=[{_fmt_metrics(metrics_struct['all'], args.task)}]"
@@ -4702,6 +5001,13 @@ def _copy_precomputed_method(out_dir: Path, method: str,
         shutil.copy2(src_pred, fusion_dir / f'{method}_predictions.csv')
         print(f"    Copied predictions: {src_pred.name}")
 
+    confidence_source = (src / f"{method}-confidence.csv"
+                         if src != out_dir
+                         else out_dir / f"{method}-confidence.csv")
+    if confidence_source.exists():
+        shutil.copy2(confidence_source,
+                     fusion_dir / f"{method}-confidence.csv")
+
     src_fold = (src / 'fold_metrics.csv' if src != out_dir
                 else out_dir / f'{method}_fold_metrics.csv')
     if src_fold.exists():
@@ -4807,12 +5113,16 @@ def _precomputed_covers_folds(info, expected_speakers_by_fold, args=None):
                            ("ensemble", bool(args.use_ensemble)),
                            ("ensemble_models", list(args.ensemble_models)),
                            ("ensemble_weights", args.ensemble_weights),
-                           ("ensemble_voting", args.ensemble_voting)):
+                           ("ensemble_voting", args.ensemble_voting),
+                           ("confidence_bootstrap_repeats",
+                            args.confidence_bootstrap_repeats),
+                           ("confidence_level", args.confidence_level)):
             if config.get(key) != value:
                 return False
         expected_inputs = _input_file_fingerprints({
             "asr_file": args.asr_file,
             "demo_file": args.demo_file,
+            "subgroup_file": args.subgroup_file,
             **({"audio_features_file": args.audio_features_file}
                if info.get("method") == "audio_only" else {}),
         })
@@ -4831,6 +5141,9 @@ def _precomputed_covers_folds(info, expected_speakers_by_fold, args=None):
             if (config.get("audio_features_file") != str(args.audio_features_file)
                     or config.get("audio_top_k") != args.audio_top_k):
                 return False
+        confidence_path = info["source"] / f"{info.get('method')}-confidence.csv"
+        if not confidence_path.exists():
+            return False
     for fold_key, expected in expected_speakers_by_fold.items():
         try:
             fold_idx = int(fold_key)
@@ -4880,6 +5193,13 @@ def _fusion_results_complete(fusion_dir: Path, all_methods: List[str]) -> bool:
     missing = required - existing
     if missing:
         print(f"  ⚠️ Fusion incomplete: {len(missing)} methods missing")
+        return False
+    required_confidence = {f"{method}-confidence.csv" for method in all_methods}
+    existing_confidence = {path.name for path in fusion_dir.glob("*-confidence.csv")}
+    missing_confidence = required_confidence - existing_confidence
+    if missing_confidence:
+        print(f"  ⚠️ Fusion confidence intervals missing for: "
+              f"{sorted(missing_confidence)}")
         return False
     return True
 
@@ -5128,8 +5448,12 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
           f"speaker-stratified folds in {splits_dir}")
     folds = make_outer_folds(train_df, args)
     for fold_idx, (fold_train, fold_val) in enumerate(folds):
-        fold_train.to_csv(splits_dir / f"fold{fold_idx}_train.csv", index=False)
-        fold_val.to_csv(splits_dir / f"fold{fold_idx}_val.csv", index=False)
+        _speaker_id_split_frame(fold_train).to_csv(
+            splits_dir / f"fold{fold_idx}_train.csv", index=False
+        )
+        _speaker_id_split_frame(fold_val).to_csv(
+            splits_dir / f"fold{fold_idx}_val.csv", index=False
+        )
     return folds
 
 
@@ -5176,7 +5500,12 @@ def _restore_rationale_column(split_df: pd.DataFrame,
 
 
 def _cv_data_and_cache_dir(splits_dir, train_df, val_df):
-    """Build outer CV from every non-test speaker and keep its cache separate."""
+    """Build outer CV from every non-test speaker using one shared fold cache.
+
+    New runs write foldN_train/val directly under --splits-dir so other
+    experiments and the standalone feature selector can consume the same
+    files. Existing cv_non_test caches remain supported and are reused.
+    """
     cv_df = pd.concat([train_df, val_df], ignore_index=True)
     if cv_df.empty:
         raise ValueError("No speakers are available for outer cross-validation.")
@@ -5184,7 +5513,21 @@ def _cv_data_and_cache_dir(splits_dir, train_df, val_df):
     val_speakers = set(_speaker_key(val_df["speaker_id"]).dropna())
     if train_speakers & val_speakers:
         raise ValueError("Final train and validation splits overlap by speaker.")
-    fold_cache_dir = Path(splits_dir) / "cv_non_test"
+    root = Path(splits_dir)
+    legacy = root / "cv_non_test"
+
+    def _has_fold_files(directory):
+        return (any(directory.glob("fold*_train.csv"))
+                or any(directory.glob("fold*_val.csv")))
+
+    root_has_folds = _has_fold_files(root)
+    legacy_has_folds = _has_fold_files(legacy)
+    if root_has_folds and legacy_has_folds:
+        raise ValueError(
+            f"Both {root} and {legacy} contain fold files. Keep one canonical "
+            "fold cache (or use a new --splits-dir) to avoid ambiguous splits."
+        )
+    fold_cache_dir = root if root_has_folds or not legacy_has_folds else legacy
     fold_cache_dir.mkdir(parents=True, exist_ok=True)
     return cv_df.reset_index(drop=True), fold_cache_dir
 
@@ -5298,6 +5641,20 @@ def _fit_single_modality_model(Xtr, Xva, ytr_original, args):
 def _save_fold_method_outputs(method, fold_idx, val_df, y_true, y_pred_raw,
                                y_proba, metrics, out_dir, args) -> Dict:
     """Build a per-fold record."""
+    if args.task == "classification" and y_proba is not None:
+        probabilities = np.asarray(y_proba)
+        probability_frame = pd.DataFrame({
+            "y_true": np.asarray(y_true).astype(int),
+            "y_pred": np.asarray(y_pred_raw).astype(int),
+        })
+        if probabilities.ndim == 1:
+            probability_frame["y_proba"] = probabilities
+        elif probabilities.ndim == 2 and probabilities.shape[1] == 2:
+            probability_frame["y_proba"] = probabilities[:, 1]
+        elif probabilities.ndim == 2:
+            for class_idx in range(probabilities.shape[1]):
+                probability_frame[f"y_proba_class{class_idx}"] = probabilities[:, class_idx]
+        metrics.update(_classification_auc_from_frame(probability_frame))
     return {
         "fold": fold_idx,
         "speaker_ids": val_df.index.values if hasattr(val_df, "index")
@@ -5380,6 +5737,7 @@ def _aggregate_and_save(method, fold_records, out_dir, args,
     metrics_struct = _compute_stratified_metrics(combined, args, subgroup_ids)
     with open(out_dir / f"{method}_aggregate_metrics.json", "w") as f:
         json.dump(convert_to_serializable(metrics_struct), f, indent=2)
+    _write_confidence_csv(combined, out_dir, method, args, subgroup_ids)
 
     print(f"  ✓ {method}: {len(combined)} samples, "
           f"all=[{_fmt_metrics(metrics_struct['all'], args.task)}]"
@@ -5461,6 +5819,7 @@ def run_leakage_safe_fusion(args):
     cohort_inputs = _input_file_fingerprints({
         "asr_file": args.asr_file,
         "demo_file": args.demo_file,
+        "subgroup_file": args.subgroup_file,
     })
     reduction_config = {
         "oof_coverage": "full_non_test_cohort_v1",
@@ -5479,6 +5838,9 @@ def run_leakage_safe_fusion(args):
         "ensemble_models": list(args.ensemble_models),
         "ensemble_weights": args.ensemble_weights,
         "ensemble_voting": str(args.ensemble_voting),
+        "confidence_bootstrap_repeats": int(args.confidence_bootstrap_repeats),
+        "confidence_level": float(args.confidence_level),
+        "subgroup_file": str(getattr(args, "subgroup_file", "") or ""),
         "audio_top_k": getattr(args, "audio_top_k", None),
         "audio_features_file": str(getattr(args, "audio_features_file", "") or ""),
         "embedding_layer": str(getattr(args, "embedding_layer", "-1")),
@@ -6258,15 +6620,7 @@ def _audio_only_prediction_frame(
 
 
 def _audio_only_metrics(predictions: pd.DataFrame, args) -> Dict:
-    y_true = predictions["y_true"].to_numpy()
-    y_pred = predictions["y_pred"].to_numpy()
-    if args.task == "classification":
-        y_true = y_true.astype(int)
-        y_pred = y_pred.astype(int)
-    metrics = score_meta_model(
-        None, y_pred, y_true, args.task,
-        y_scale="original", pred_scale="original",
-    )
+    metrics = _compute_stratified_metrics(predictions, args)["all"] or {}
     metrics["n"] = int(len(predictions))
     return metrics
 
@@ -6309,6 +6663,12 @@ def _speaker_rows_for_fold(dataset, split_rows):
 def _shared_split_paths(args, output_dir):
     splits_dir = Path(args.splits_dir) if args.splits_dir else output_dir / "splits"
     splits_dir.mkdir(parents=True, exist_ok=True)
+    if not getattr(args, "splits_dir", None):
+        print(
+            "  ⚠️ --splits-dir was not provided; this run uses "
+            f"{splits_dir}. Use one explicit shared path across model runs "
+            "to guarantee identical speaker folds."
+        )
     return splits_dir
 
 
@@ -6456,6 +6816,8 @@ def _save_modality_outputs(output_dir, predictions, fold_metrics, args,
     aggregate = _compute_stratified_metrics(predictions, args, subgroup_ids)
     (output_dir / "aggregate_metrics.json").write_text(
         json.dumps(convert_to_serializable(aggregate), indent=2), encoding="utf-8")
+    _write_confidence_csv(predictions, output_dir, output_dir.name, args,
+                          subgroup_ids)
     if expected_speakers_by_fold is not None:
         (output_dir / "oof_coverage_status.json").write_text(json.dumps({
             "complete": True,
@@ -6515,6 +6877,7 @@ def run_audio_only_baseline(args) -> Path:
             "asr_file": args.asr_file,
             "demo_file": args.demo_file,
             "audio_features_file": args.audio_features_file,
+            "subgroup_file": args.subgroup_file,
         }),
         "audio_features_file": str(args.audio_features_file),
         "splits_dir": str(splits_dir),
@@ -6532,6 +6895,8 @@ def run_audio_only_baseline(args) -> Path:
         "ensemble_models": list(args.ensemble_models),
         "ensemble_weights": args.ensemble_weights,
         "ensemble_voting": args.ensemble_voting,
+        "confidence_bootstrap_repeats": args.confidence_bootstrap_repeats,
+        "confidence_level": args.confidence_level,
         "hpo": False,
         "text_model": False,
         "fusion": False,
@@ -6693,6 +7058,8 @@ def run_audio_only_baseline(args) -> Path:
             test, final_pred, final_proba, final_model, args, label_names, "final_test"
         )
         final_test_predictions.to_csv(output_dir / "final_test_predictions.csv", index=False)
+        _write_confidence_csv(final_test_predictions, output_dir, "final_test",
+                              args, subgroup_ids)
         final_test_metrics = _audio_only_metrics(final_test_predictions, args)
         with (output_dir / "final_test_metrics.json").open("w", encoding="utf-8") as f:
             json.dump(convert_to_serializable(final_test_metrics), f, indent=2)
@@ -6960,6 +7327,7 @@ def run_text_only_baseline(args) -> Path:
         "input_files": _input_file_fingerprints({
             "asr_file": args.asr_file,
             "demo_file": args.demo_file,
+            "subgroup_file": args.subgroup_file,
         }),
         "model_name": args.model_name,
         "questions": requested_questions,
@@ -6972,6 +7340,8 @@ def run_text_only_baseline(args) -> Path:
         "ensemble_models": list(args.ensemble_models),
         "ensemble_weights": args.ensemble_weights,
         "ensemble_voting": args.ensemble_voting,
+        "confidence_bootstrap_repeats": args.confidence_bootstrap_repeats,
+        "confidence_level": args.confidence_level,
         "embedding_reduction": args.embedding_reduction,
         "meta_model": args.meta_model,
         "regression_mode": args.regression_mode,
@@ -7157,6 +7527,8 @@ def run_text_only_baseline(args) -> Path:
             list(metadata.get("labels", [])), "final_test",
         )
         test_predictions.to_csv(output_dir / "final_test_predictions.csv", index=False)
+        _write_confidence_csv(test_predictions, output_dir, "final_test",
+                              args, subgroup_ids)
         test_metrics = _audio_only_metrics(test_predictions, args)
         (output_dir / "final_test_metrics.json").write_text(
             json.dumps(convert_to_serializable(test_metrics), indent=2),
@@ -7227,7 +7599,9 @@ def build_parser() -> argparse.ArgumentParser:
     _add(p, 'force_recompute', action='store_true')
     _add(p, 'force_hpo', action='store_true',
          help="Force rerun of HPO even if cached params exist")
-    _add(p, 'splits_dir', type=str, default=None)
+    _add(p, 'splits_dir', type=str, default=None,
+         help="Shared speaker split directory; pass the same path across "
+              "audio-only, text-only, fusion, and feature-selection runs")
     _add(p, 'train_frac', type=float, default=0.7)
     _add(p, 'val_frac', type=float, default=0.1)
     _add(p, 'test_frac', type=float, default=0.2)
@@ -7326,7 +7700,12 @@ def build_parser() -> argparse.ArgumentParser:
          help="Number of top audio features to save in the SHAP summary")
     _add(p, 'shap_samples', type=int, default=100,
          help="Maximum total out-of-fold audio rows to explain with SHAP")
-    _add(p, 'subgroup_file', type=str, default=None)
+    _add(p, 'subgroup_file', type=str, default=None,
+         help="Text file with one Dys speaker_id per line; remaining speakers are Typ")
+    _add(p, 'confidence_bootstrap_repeats', type=int, default=1000,
+         help="Speaker-level bootstrap repetitions for 95% confidence intervals")
+    _add(p, 'confidence_level', type=float, default=0.95,
+         help="Confidence level for OOF metric intervals")
     _add(p, 'fusion_methods', type=str, nargs='+', default=['all'])
     _add(p, 'fusion_novel', type=str, nargs='+', default=['all'])
     _add(p, 'text_index', type=int, default=-1)
@@ -7356,6 +7735,14 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     if args.asr_file is None and args.csv_file is not None:
         args.asr_file = args.csv_file
+
+    if (args.stage in ("all", "fusion", "audio-only", "text-only")
+            and not args.splits_dir):
+        parser.error(
+            "--splits-dir is required for model runs. Reuse the same directory "
+            "across audio-only, text-only, fusion, and model configurations "
+            "to keep speaker folds identical."
+        )
 
     if getattr(args, "use_tract", False):
         if args.task != "regression":
@@ -7390,6 +7777,10 @@ def main(argv: Optional[List[str]] = None) -> int:
         parser.error("--audio-top-k must be >= 1 when provided")
     if args.top_k is not None and args.top_k < 1:
         parser.error("--top-k must be >= 1 when provided")
+    if args.confidence_bootstrap_repeats < 1:
+        parser.error("--confidence-bootstrap-repeats must be >= 1")
+    if not 0.0 < args.confidence_level < 1.0:
+        parser.error("--confidence-level must be between 0 and 1")
 
     try:
         if args.stage == 'audio-only':

@@ -68,22 +68,24 @@ The train/test split and CV folds are grouped by speaker to avoid speaker leakag
 ## Shared Modality Experiments
 
 `--splits-dir` is a shared speaker-split cache. The first run in an empty
-directory creates `final_train.csv`, `final_val.csv`, `final_test.csv`, and
-`cv_non_test/foldN_train.csv`/`cv_non_test/foldN_val.csv`. The outer folds cover
+directory writes `foldN_train.csv`/`foldN_val.csv` directly in it, alongside
+`final_train.csv`, `final_val.csv`, and `final_test.csv`. The outer folds cover
 all non-test speakers (train plus validation); with `--test-frac 0`, that is the
-entire eligible dataset. Audio-only, text-only, and fusion runs must use the same
-directory, target, and ASR/demo cohort. Later runs reuse those exact speaker
-assignments; the seed and split fractions apply only when the cache is first
-created. The requested fold count must still match. If a
-populated directory does not match the current speaker roster or fold count,
-the program stops instead of silently making new folds. Keep `--questions` out
-of the split definition: all valid ASR questions establish the shared cohort,
-while the selected questions control only text modeling. Start with an empty
-cache directory or one created by this pipeline; legacy per-fold split folders
-without `final_*.csv` are not silently imported. Existing train-only fold
-caches remain untouched; the first run with the full-cohort fold layout creates
-`cv_non_test/` and retrains any cached question model whose recorded speaker
-roster differs.
+entire eligible dataset. Older caches with folds in `cv_non_test/` are also
+reused. Audio-only, text-only, and fusion runs must pass the same explicit
+`--splits-dir` and use the same ASR/demo cohort to guarantee identical speaker
+assignments. Later runs reuse those exact assignments; the seed and split
+fractions apply only when the cache is first created. The requested fold count
+must still match. If a populated directory does not match the current speaker
+roster or fold count, the program stops instead of silently making new folds.
+Keep `--questions` out of the split definition: all valid ASR questions
+establish the shared cohort, while selected questions control only text
+modeling. A directory containing direct `foldN_train.csv`/`foldN_val.csv`
+files can be imported if they form a complete speaker-level K-fold: train and
+validation are disjoint, each fold covers the same CV cohort, and each speaker
+is validation exactly once. Speakers outside that cohort are preserved as the
+final test set. The same directory can be passed to `feature_selection.py`,
+which fits feature ranking and voting on each fold's training speakers only.
 
 Set a nonzero `--test-frac` to reserve a final held-out test set. Audio-only and
 text-only report that final-test result; the current fusion stage reports its
@@ -97,6 +99,44 @@ score units. The examples
 below reserve 10%; set `--test-frac 0` only when you intentionally want no final
 holdout. Use a separate output directory for each model/configuration, but the
 same `--splits-dir`.
+
+### Fold-local feature selection
+
+Either `question_ensemble_fusion.py` or `feature_selection.py` can initialize
+an empty shared split directory. Both write the same speaker assignments and
+final split files; whichever runs second reuses them and rejects a changed
+cohort or fold count. Split cache files contain unique `speaker_id` values;
+QEF hydrates those assignments back to its current utterance data. If feature
+selection initializes the directory, use the same task, target, seed, fold
+count, split fractions, and labeled speaker cohort for QEF. Each fold writes
+its own selected train and validation tables; no feature list ranked on all
+speakers is used to score a validation fold.
+`feature_stability.csv` summarizes selection frequency across folds and is
+descriptive only.
+
+```bash
+python feature_selection.py \\
+  --input data/audio_features.csv \\
+  --demo data/demographic_info.csv \\
+  --target-col class1 --task classification \\
+  --id speaker_id \\
+  --splits-dir outputs/shared_class1_splits \\
+  --train-frac 0.8 --val-frac 0.1 --test-frac 0.1 \\
+  --n-cv-folds 5 --seed 42 \\
+  --top-k 40 --output outputs/feature_selection
+```
+
+Classification results include ROC-AUC (macro one-vs-rest for multiclass) when
+class probabilities are available. OOF and held-out predictions also get a
+speaker-clustered percentile bootstrap report with 95% CIs and 1,000 repeats,
+for example `text_only/text_only-confidence.csv`,
+`audio_only/audio_only-confidence.csv`, or
+`fusion_results/leakage_safe_5fold/early-confidence.csv`. Each CSV has rows for
+`All`, `Dys`, and `Typ` and columns for the estimate, CI bounds, speaker count,
+and valid bootstrap repeats. Pass `--subgroup-file dys_ids.txt` with one Dys
+`speaker_id` per line; all other prediction speakers are treated as Typ. Without
+that file, only the `All` rows are calculated. Adjust the defaults with
+`--confidence-bootstrap-repeats` and `--confidence-level` if needed.
 
 ### Audio-only sweep
 
