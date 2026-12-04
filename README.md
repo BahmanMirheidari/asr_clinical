@@ -104,27 +104,41 @@ same `--splits-dir`.
 
 Either `question_ensemble_fusion.py` or `feature_selection.py` can initialize
 an empty shared split directory. Both write the same speaker assignments and
-final split files; whichever runs second reuses them and rejects a changed
-cohort or fold count. Split cache files contain unique `speaker_id` values;
-QEF hydrates those assignments back to its current utterance data. If feature
-selection initializes the directory, use the same task, target, seed, fold
-count, split fractions, and labeled speaker cohort for QEF. Each fold writes
-its own selected train and validation tables; no feature list ranked on all
-speakers is used to score a validation fold.
-`feature_stability.csv` summarizes selection frequency across folds and is
-descriptive only.
+final split files. Feature selection now requires the same `--asr-file` and
+`--demo` inputs as QEF, and uses QEF's ASR parsing, target filtering, and
+speaker-level split algorithm. Split CSVs contain the complete current
+ASR/demo-merged utterance rows (including utterance/question/text/label), not
+ID-only lists. Existing ID-only caches are hydrated in place while preserving
+their speaker assignments. A populated cache is reused and rejected if the
+ASR/demo cohort or fold count is incompatible. Use the same task, target, seed,
+fold count, split fractions, ASR file, and demo file in both commands. The
+printed cohort counts distinguish speakers held out for final test from
+feature participants excluded because they are not in the eligible ASR/demo
+cohort. Each fold writes its own selected train and validation feature tables;
+those fold-local rankings are used only to form the cross-fold consensus, not
+for test/evaluation. After CV, features are ordered by selection frequency and
+then mean rank. `selected_features.csv` contains the final feature names and
+agreement statistics. `selected_feature_data.csv` contains one row per matched
+speaker, with the speaker ID, target, and selected feature columns. Feature
+missing values are preserved; fit any imputer inside the downstream training
+folds. `--final-top-k` controls the consensus list size and defaults to
+`--top-k`.
 
 ```bash
-python feature_selection.py \\
+python -m asr_clinical.feature_selection \\
   --input data/audio_features.csv \\
+  --asr-file data/asr.txt \\
   --demo data/demographic_info.csv \\
   --target-col class1 --task classification \\
   --id speaker_id \\
   --splits-dir outputs/shared_class1_splits \\
   --train-frac 0.8 --val-frac 0.1 --test-frac 0.1 \\
   --n-cv-folds 5 --seed 42 \\
-  --top-k 40 --output outputs/feature_selection
+  --top-k 40 --final-top-k 40 --output outputs/feature_selection
 ```
+
+The final outputs are `selected_features.csv` and `selected_feature_data.csv`.
+Per-fold ranking and agreement reports remain under `foldN/` for auditing.
 
 Classification results include ROC-AUC (macro one-vs-rest for multiclass) when
 class probabilities are available. OOF and held-out predictions also get a

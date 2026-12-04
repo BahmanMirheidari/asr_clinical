@@ -1873,19 +1873,14 @@ def compute_subgroup_metrics(df, args, subgroup_ids=None):
 #  SPLIT MANAGEMENT
 # =======================================================================
 
-def _speaker_id_split_frame(df: pd.DataFrame) -> pd.DataFrame:
-    """Persist only the unique speaker roster; split files are assignment lists."""
-    if "speaker_id" not in df.columns:
-        raise ValueError("Cannot write speaker split without speaker_id")
-    ids = df[["speaker_id"]].drop_duplicates().copy()
-    ids["_speaker_sort_key"] = _speaker_key(ids["speaker_id"])
-    ids = ids.sort_values("_speaker_sort_key", kind="mergesort")
-    return ids[["speaker_id"]].reset_index(drop=True)
-
-
 class SplitManager:
     def __init__(self, splits_dir: Path, task: str, train_frac: float,
-                 val_frac: float, test_frac: float, seed: int, n_folds: int = 5):
+                 val_frac: float, test_frac: float, seed: int, n_folds: int = 5,
+                 lenient_roster: bool = False):
+        # lenient_roster (--demo-cohort): cached splits are the source of truth.
+        # Cached speakers with no data in the current modality are omitted
+        # instead of raising, and cached split files are never overwritten.
+        self.lenient_roster = bool(lenient_roster)
         self.splits_dir = Path(splits_dir)
         self.task = task
         self.train_frac = train_frac
@@ -1957,7 +1952,17 @@ class SplitManager:
                     f"Cached final split files in {self.splits_dir} contain "
                     "speaker overlap; refusing to change assignments."
                 )
-            if cached_speakers != current_speakers:
+            if self.lenient_roster and cached_speakers != current_speakers:
+                removed = sorted(cached_speakers - current_speakers)
+                added = sorted(current_speakers - cached_speakers)
+                print(
+                    f"  ⚠️ demo-cohort: {len(removed)} cached speaker(s) have no "
+                    f"data in this run and are omitted; {len(added)} speaker(s) "
+                    "not in the cached splits go to the final test part."
+                )
+                if added:
+                    cached_sets[-1] = cached_sets[-1] | set(added)
+            if cached_speakers != current_speakers and not self.lenient_roster:
                 removed = sorted(cached_speakers - current_speakers)
                 added = sorted(current_speakers - cached_speakers)
                 raise ValueError(
@@ -1970,6 +1975,9 @@ class SplitManager:
                 df.loc[current_keys.isin(keys)].copy().reset_index(drop=True)
                 for keys in cached_sets
             )
+            if not self.lenient_roster:   # lenient: keep the shared cache untouched
+                for path, part in zip((train_path, val_path, test_path), hydrated):
+                    part.to_csv(path, index=False)
             return hydrated
         if self._external_fold_cache:
             return self._final_splits_from_fold_cache(df)
@@ -1979,9 +1987,9 @@ class SplitManager:
             train_df = df.iloc[train_idx].reset_index(drop=True)
             val_df = df.iloc[val_idx].reset_index(drop=True)
             test_df = pd.DataFrame()
-            _speaker_id_split_frame(train_df).to_csv(train_path, index=False)
-            _speaker_id_split_frame(val_df).to_csv(val_path, index=False)
-            pd.DataFrame(columns=["speaker_id"]).to_csv(test_path, index=False)
+            train_df.to_csv(train_path, index=False)
+            val_df.to_csv(val_path, index=False)
+            pd.DataFrame(columns=df.columns).to_csv(test_path, index=False)
             return train_df, val_df, test_df
         trainval_idx, test_idx = self._speaker_split(df, self.test_frac,
                                                       self.seed)
@@ -1994,7 +2002,7 @@ class SplitManager:
         val_df = trainval_df.iloc[val_idx].reset_index(drop=True)
         for df_out, path in zip([train_df, val_df, test_df],
                                 [train_path, val_path, test_path]):
-            _speaker_id_split_frame(df_out).to_csv(path, index=False)
+            df_out.to_csv(path, index=False)
         return train_df, val_df, test_df
 
     def _final_splits_from_fold_cache(self, df: pd.DataFrame):
@@ -2047,7 +2055,13 @@ class SplitManager:
                 "exactly one fold."
             )
         unknown = fold_roster - current_speakers
-        if unknown:
+        if unknown and self.lenient_roster:
+            print(
+                f"  ⚠️ demo-cohort: {len(unknown)} fold speaker(s) have no data "
+                "in this run and are omitted from train/eval/aggregation."
+            )
+            fold_roster = fold_roster - unknown
+        elif unknown:
             raise ValueError(
                 "External folds reference speakers absent from current merged "
                 f"data: {sorted(unknown)[:8]}"
@@ -2063,11 +2077,10 @@ class SplitManager:
         train_df = df.loc[current_keys.isin(fold_roster)].copy().reset_index(drop=True)
         val_df = df.iloc[0:0].copy()
         test_df = df.loc[current_keys.isin(test_speakers)].copy().reset_index(drop=True)
-        for part, name in ((train_df, "train"), (val_df, "val"),
-                           (test_df, "test")):
-            _speaker_id_split_frame(part).to_csv(
-                self.splits_dir / f"final_{name}.csv", index=False
-            )
+        if not self.lenient_roster:
+            for part, name in ((train_df, "train"), (val_df, "val"),
+                               (test_df, "test")):
+                part.to_csv(self.splits_dir / f"final_{name}.csv", index=False)
         print(
             f"  ✓ Imported external speaker folds: CV={len(fold_roster)}, "
             f"final_test={len(test_speakers)} speakers"
@@ -2093,12 +2106,18 @@ class SplitManager:
                 test_df.to_csv(test_copy_path, index=False)
             cached_train = pd.read_csv(train_path)
             cached_val = pd.read_csv(val_path)
-            if set(cached_train.columns) == {"speaker_id"}:
-                train_ids = set(_speaker_key(cached_train["speaker_id"]))
-                val_ids = set(_speaker_key(cached_val["speaker_id"]))
-                keys = _speaker_key(train_df["speaker_id"])
-                cached_train = train_df.loc[keys.isin(train_ids)].copy().reset_index(drop=True)
-                cached_val = train_df.loc[keys.isin(val_ids)].copy().reset_index(drop=True)
+            if "speaker_id" not in cached_train or "speaker_id" not in cached_val:
+                raise ValueError(
+                    f"Cached fold {fold_idx} must include speaker_id in both "
+                    "train and validation CSVs."
+                )
+            train_ids = set(_speaker_key(cached_train["speaker_id"]))
+            val_ids = set(_speaker_key(cached_val["speaker_id"]))
+            keys = _speaker_key(train_df["speaker_id"])
+            cached_train = train_df.loc[keys.isin(train_ids)].copy().reset_index(drop=True)
+            cached_val = train_df.loc[keys.isin(val_ids)].copy().reset_index(drop=True)
+            cached_train.to_csv(train_path, index=False)
+            cached_val.to_csv(val_path, index=False)
             folds.append((cached_train, cached_val))
         return folds
 
@@ -2128,10 +2147,10 @@ class SplitManager:
             val_speakers = speakers.iloc[va_i]["speaker_id"].values
             fold_train = train_df[train_df["speaker_id"].isin(train_speakers)].reset_index(drop=True)
             fold_val = train_df[train_df["speaker_id"].isin(val_speakers)].reset_index(drop=True)
-            _speaker_id_split_frame(fold_train).to_csv(
+            fold_train.to_csv(
                 self.splits_dir / f"fold{fold_idx}_train.csv", index=False
             )
-            _speaker_id_split_frame(fold_val).to_csv(
+            fold_val.to_csv(
                 self.splits_dir / f"fold{fold_idx}_val.csv", index=False
             )
             if not test_df.empty:
@@ -2169,8 +2188,8 @@ class SplitManager:
             tr_i, te_i = next(splitter.split(speaker_labels))
         tr_sp = speaker_labels.iloc[tr_i]["speaker_id"].values
         te_sp = speaker_labels.iloc[te_i]["speaker_id"].values
-        return (df_work[df_work["speaker_id"].isin(tr_sp)].index.to_numpy(),
-                df_work[df_work["speaker_id"].isin(te_sp)].index.to_numpy())
+        return (np.flatnonzero(df_work["speaker_id"].isin(tr_sp).to_numpy()),
+                np.flatnonzero(df_work["speaker_id"].isin(te_sp).to_numpy()))
 
 
 # ═══════════════════════════════════════════════════════════════════════
@@ -2946,7 +2965,7 @@ def verify_embeddings_changed(model_dir: Path, df: pd.DataFrame, args,
 #  FEATURE TABLE BUILDING
 # =======================================================================
 
-def build_feature_table(embedding_paths: dict, questions: list):
+def build_feature_table(embedding_paths: dict, questions: list, min_questions: int = 1):
     """Build feature table from embeddings."""
     tables = []
     question_means = {}
@@ -2989,6 +3008,23 @@ def build_feature_table(embedding_paths: dict, questions: list):
 
     print(f"  After OUTER join: {len(merged)} speakers")
 
+    # ── NEW: require at least `min_questions` questions per speaker ──
+    coverage = pd.DataFrame(index=merged.index)
+    for q in questions:
+        qcols = [c for c in merged.columns if c.startswith(f"{q}__")]
+        coverage[q] = (merged[qcols].notna().any(axis=1)
+                       if qcols else False)
+    n_q = coverage.sum(axis=1)
+    keep = n_q >= max(1, int(min_questions))
+    if (~keep).any():
+        dropped = merged.index[~keep].tolist()
+        print(f"  ⚠️  Dropping {len(dropped)} speaker(s) with fewer than "
+              f"{min_questions} question(s): {dropped[:5]}"
+              f"{' ...' if len(dropped) > 5 else ''}")
+        merged = merged.loc[keep]
+    # ─────────────────────────────────────────────────────────────────
+
+    # existing mean-fill + zero-fill stay as they are
     for q in questions:
         if q in question_means:
             for col in [c for c in merged.columns if c.startswith(f"{q}__")]:
@@ -2998,10 +3034,6 @@ def build_feature_table(embedding_paths: dict, questions: list):
     feature_cols = [c for c in merged.columns if "__" in c]
     merged[feature_cols] = merged[feature_cols].fillna(0.0)
     merged = merged[feature_cols + ["y_true"]]
-
-    print(f"  Final feature columns: {len(feature_cols)}")
-    print(f"  Final speakers: {len(merged)}")
-
     return merged, feature_cols
 
 
@@ -5404,6 +5436,8 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
         expected_speakers = set(expected_by_key)
         val_seen = []
         folds = []
+        lenient = bool(getattr(args, "demo_cohort", False))
+        dropped_keys = set()
         print(f"  ✓ Reusing cached speaker folds from {splits_dir}")
         for fold_idx, train_path in pairs:
             val_path = splits_dir / f"fold{fold_idx}_val.csv"
@@ -5423,6 +5457,11 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
                     f"Speaker leakage in cached fold {fold_idx}: "
                     f"{sorted(overlap)[:8]}"
                 )
+            if lenient:
+                # demo-cohort: fold speakers without data in this run are omitted
+                dropped_keys |= (tr_keys | va_keys) - expected_speakers
+                tr_keys &= expected_speakers
+                va_keys &= expected_speakers
             if tr_keys | va_keys != expected_speakers:
                 raise ValueError(
                     f"Cached fold {fold_idx} speaker roster differs from the "
@@ -5434,9 +5473,15 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
             va_ids = {expected_by_key[key] for key in va_keys}
             fold_train = train_df[train_df["speaker_id"].isin(tr_ids)].copy().reset_index(drop=True)
             fold_val = train_df[train_df["speaker_id"].isin(va_ids)].copy().reset_index(drop=True)
+            if not lenient:   # lenient: never overwrite the shared fold cache
+                fold_train.to_csv(train_path, index=False)
+                fold_val.to_csv(val_path, index=False)
             print(f"    fold {fold_idx}: train={len(tr_ids)} speakers, "
                   f"val={len(va_ids)} speakers")
             folds.append((fold_train, fold_val))
+        if dropped_keys:
+            print(f"  ⚠️ demo-cohort: {len(dropped_keys)} cached fold speaker(s) "
+                  "have no data in this run and are omitted")
         if set(val_seen) != expected_speakers or len(val_seen) != len(expected_speakers):
             raise ValueError(
                 "Cached validation folds must assign every CV speaker "
@@ -5448,12 +5493,8 @@ def _load_or_create_outer_folds(splits_dir, train_df, args):
           f"speaker-stratified folds in {splits_dir}")
     folds = make_outer_folds(train_df, args)
     for fold_idx, (fold_train, fold_val) in enumerate(folds):
-        _speaker_id_split_frame(fold_train).to_csv(
-            splits_dir / f"fold{fold_idx}_train.csv", index=False
-        )
-        _speaker_id_split_frame(fold_val).to_csv(
-            splits_dir / f"fold{fold_idx}_val.csv", index=False
-        )
+        fold_train.to_csv(splits_dir / f"fold{fold_idx}_train.csv", index=False)
+        fold_val.to_csv(splits_dir / f"fold{fold_idx}_val.csv", index=False)
     return folds
 
 
@@ -5951,10 +5992,17 @@ def run_leakage_safe_fusion(args):
         print(f"  Using shared split cache: {splits_dir}")
     else:
         print(f"  Using output split cache: {splits_dir}")
+    if _demo_cohort_enabled(args):
+        _prepare_demo_splits(args, splits_dir)
     split_mgr = SplitManager(splits_dir, args.task, args.train_frac,
                               args.val_frac, args.test_frac, args.seed,
-                              n_folds=args.n_cv_folds)
+                              n_folds=args.n_cv_folds,
+                              lenient_roster=_demo_cohort_enabled(args))
     train_df, val_df, test_df = split_mgr.get_final_splits(df)
+    if _demo_cohort_enabled(args):
+        train_df, val_df, test_df, _ = _apply_cohort_omission(
+            args, out_dir, "fusion", _speakers_with_requested_questions(df, args),
+            df, train_df, val_df, test_df, [])
     if getattr(args, "use_tract", False):
         train_df = _restore_rationale_column(train_df, df)
         val_df = _restore_rationale_column(val_df, df)
@@ -6506,7 +6554,7 @@ def _audio_only_fill_values(x_train: np.ndarray) -> np.ndarray:
 
 
 def _audio_only_matrix(df: pd.DataFrame, feature_cols: List[str], fill_values=None):
-    values = df[feature_cols].to_numpy(dtype=float)
+    values = df[feature_cols].to_numpy(dtype=float, copy=True)  # writable on pandas>=3
     values[~np.isfinite(values)] = np.nan
     if fill_values is None:
         fill_values = _audio_only_fill_values(values)
@@ -6776,19 +6824,189 @@ def _signature_for_speakers(signature, speakers):
     }, sort_keys=True)
 
 
-def _load_common_split_data(args, output_dir):
+# =======================================================================
+#  DEMO-FIRST COHORT  (--demo-cohort)
+# =======================================================================
+# The demo file defines the universe of speakers. Splits are created once from
+# ALL demo speakers (modality independent) and reused by every stage. Each
+# modality then omits, from train / eval / aggregation, the speakers that have
+# no data for it: no question text for the requested questions (text), no
+# usable audio row (audio). Speakers with at least one question are kept even
+# if they miss other questions.
+
+def _demo_cohort_enabled(args) -> bool:
+    return bool(getattr(args, "demo_cohort", False))
+
+
+def _read_demo_roster(args) -> pd.DataFrame:
+    """One row per demo speaker that has a usable target value."""
+    path = getattr(args, "demo_file", None)
+    if not path:
+        raise ValueError("--demo-cohort requires --demo-file.")
+    demo = pd.read_csv(path)
+    by_lower = {str(c).strip().lower(): c for c in demo.columns}
+
+    def _find(name, flag):
+        if name in demo.columns:
+            return name
+        hit = by_lower.get(str(name).strip().lower())
+        if hit is None:
+            raise ValueError(
+                f"Column '{name}' not found in demo file {path}. Columns: "
+                f"{list(demo.columns)[:25]}. {flag}")
+        return hit
+
+    spk_col = _find(getattr(args, "demo_speaker_col", None) or "speaker_id",
+                    "Use --demo-speaker-col.")
+    target_col = _find(args.target_column, "Use --target-column.")
+    out = demo.copy()
+    out["speaker_id"] = demo[spk_col].astype(str).str.strip()
+    raw = demo[target_col]
+    if args.task == "regression":
+        label = pd.to_numeric(raw, errors="coerce")
+    else:
+        label = raw.astype(str).str.strip()
+        label = label.where(raw.notna() & label.ne("") & label.ne("nan"))
+    out["label"] = label
+    out["question_id"] = "DEMO"
+    valid = (out["label"].notna() & out["speaker_id"].ne("")
+             & out["speaker_id"].ne("nan"))
+    if (~valid).any():
+        print(f"  ⚠️ demo-cohort: {int((~valid).sum())} demo row(s) without a "
+              "speaker id or target value are omitted")
+    out = out.loc[valid].drop_duplicates("speaker_id", keep="first")
+    return out.reset_index(drop=True)
+
+
+def _demo_only_examples(args, metadata):
+    """Cohort frame built from the demo file alone (no ASR needed)."""
+    roster = _read_demo_roster(args)
+    md = dict(metadata)
+    if args.task == "regression":
+        roster["label"] = roster["label"].astype(float)
+        return roster, md
+    mapping, labels = None, None
+    if getattr(args, "asr_file", None):
+        # Reuse the exact label ids the text/fusion runs use.
+        try:
+            _, loaded = _load_data_robustly(args, dict(metadata))
+            mapping, labels = loaded.get("label2id"), loaded.get("labels")
+        except Exception as exc:
+            print(f"  ⚠️ Could not read label mapping from ASR data: {exc}")
+    if mapping:
+        mapping = {str(k).strip(): int(v) for k, v in mapping.items()}
+    else:
+        labels = sorted(roster["label"].astype(str).unique().tolist())
+        mapping = {name: idx for idx, name in enumerate(labels)}
+        print("  ⚠️ demo-cohort: label ids derived from sorted demo labels "
+              f"{mapping}. Check they match your text/fusion runs.")
+    ids = roster["label"].astype(str).str.strip().map(mapping)
+    unknown = ids.isna()
+    if unknown.any():
+        print(f"  ⚠️ demo-cohort: {int(unknown.sum())} speaker(s) have a label "
+              "outside the label mapping and are omitted")
+    roster = roster.loc[~unknown].copy()
+    roster["label"] = ids.loc[~unknown].astype(int).to_numpy()
+    md["label2id"] = mapping
+    md["labels"] = list(labels) if labels else [
+        k for k, _ in sorted(mapping.items(), key=lambda kv: kv[1])]
+    return roster.reset_index(drop=True), md
+
+
+def _prepare_demo_splits(args, splits_dir):
+    """Create (or reuse) the modality-independent splits from ALL demo speakers."""
+    demo_df = _read_demo_roster(args)
+    mgr = SplitManager(
+        splits_dir, args.task, args.train_frac, args.val_frac,
+        args.test_frac, args.seed, n_folds=args.n_cv_folds,
+        lenient_roster=True,
+    )
+    train_df, val_df, _ = mgr.get_final_splits(demo_df)
+    cv_df, cache_dir = _cv_data_and_cache_dir(splits_dir, train_df, val_df)
+    _load_or_create_outer_folds(cache_dir, cv_df, args)
+    return demo_df
+
+
+def _speakers_with_requested_questions(df, args):
+    """Speaker keys with at least one row for a requested question."""
+    requested = {str(q).strip().upper() for q in (getattr(args, "questions", None) or [])}
+    if not requested or "question_id" not in df.columns:
+        return set(_speaker_key(df["speaker_id"]).dropna())
+    qid = df["question_id"].astype(str).str.strip().str.upper()
+    return set(_speaker_key(df.loc[qid.isin(requested), "speaker_id"]).dropna())
+
+
+def _keep_speakers(frame, keep_keys):
+    if frame is None or frame.empty or "speaker_id" not in frame.columns:
+        return frame
+    mask = _speaker_key(frame["speaker_id"]).isin(keep_keys).to_numpy(dtype=bool)
+    return frame.loc[mask].reset_index(drop=True)
+
+
+def _apply_cohort_omission(args, output_dir, modality, keep_keys, source_df,
+                           train_df, val_df, test_df, outer_folds):
+    """Drop speakers without data in this modality from every split and fold."""
+    demo_keys = set(_speaker_key(_read_demo_roster(args)["speaker_id"]).dropna())
+    source_keys = set(_speaker_key(source_df["speaker_id"]).dropna())
+    keep_keys = set(keep_keys)
+    no_source = sorted(demo_keys - source_keys)
+    no_data = sorted(source_keys - keep_keys)
+    train_df, val_df, test_df = (_keep_speakers(x, keep_keys)
+                                 for x in (train_df, val_df, test_df))
+    outer_folds = [(_keep_speakers(a, keep_keys), _keep_speakers(b, keep_keys))
+                   for a, b in outer_folds]
+    report = {
+        "modality": modality,
+        "demo_speakers": len(demo_keys),
+        "omitted_no_rows_in_modality_source": no_source,
+        "omitted_no_requested_data": no_data,
+        "speakers_used": len(demo_keys & keep_keys),
+        "final_train_val_speakers": int(len(set(_speaker_key(
+            pd.concat([train_df, val_df], ignore_index=True)["speaker_id"]).dropna()))),
+        "final_test_speakers": int(len(set(_speaker_key(
+            test_df["speaker_id"]).dropna()))) if not test_df.empty else 0,
+        "folds": [{"train": int(a["speaker_id"].nunique()),
+                   "val": int(b["speaker_id"].nunique())} for a, b in outer_folds],
+    }
+    out = Path(output_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / f"cohort_report_{modality}.json").write_text(
+        json.dumps(report, indent=2), encoding="utf-8")
+    print(f"  demo-cohort [{modality}]: {report['demo_speakers']} demo speakers; "
+          f"{len(no_source) + len(no_data)} omitted "
+          f"({len(no_source)} not in source, {len(no_data)} without requested data); "
+          f"{report['speakers_used']} used. Report: cohort_report_{modality}.json")
+    for idx, (a, b) in enumerate(outer_folds):
+        if a.empty or b.empty:
+            print(f"  ⚠️ demo-cohort: fold {idx} is empty after omission")
+    return train_df, val_df, test_df, outer_folds
+
+
+def _load_common_split_data(args, output_dir, modality="text"):
     metadata = {
         "task": args.task,
         "target_column": args.target_column,
         "model_name": args.model_name,
     }
-    df, metadata = _load_data_robustly(args, metadata)
+    lenient = _demo_cohort_enabled(args)
+    if lenient and modality == "audio":
+        df, metadata = _demo_only_examples(args, metadata)
+    else:
+        df, metadata = _load_data_robustly(args, metadata)
     splits_dir = _shared_split_paths(args, output_dir)
+    if lenient:
+        _prepare_demo_splits(args, splits_dir)
     split_mgr = SplitManager(
         splits_dir, args.task, args.train_frac, args.val_frac,
         args.test_frac, args.seed, n_folds=args.n_cv_folds,
+        lenient_roster=lenient,
     )
     train_df, val_df, test_df = split_mgr.get_final_splits(df)
+    if lenient and modality == "text":
+        keep = _speakers_with_requested_questions(df, args)
+        train_df, val_df, test_df, _ = _apply_cohort_omission(
+            args, output_dir, "text", keep, df,
+            train_df, val_df, test_df, [])
     cv_df, fold_cache_dir = _cv_data_and_cache_dir(
         splits_dir, train_df, val_df)
     outer_folds = _load_or_create_outer_folds(fold_cache_dir, cv_df, args)
@@ -6831,7 +7049,7 @@ def _save_modality_outputs(output_dir, predictions, fold_metrics, args,
 
 def run_audio_only_baseline(args) -> Path:
     """Train an audio-only ensemble without HPO or text model features."""
-    if not args.asr_file:
+    if not args.asr_file and not _demo_cohort_enabled(args):
         raise ValueError(
             "--stage audio-only requires --asr-file to establish the same "
             "labeled speaker cohort and folds as text/fusion runs."
@@ -6844,7 +7062,7 @@ def run_audio_only_baseline(args) -> Path:
     output_dir = Path(args.output_dir) / "audio_only"
     output_dir.mkdir(parents=True, exist_ok=True)
     df, metadata, splits_dir, train_df, val_df, test_df, outer_folds = (
-        _load_common_split_data(args, output_dir.parent)
+        _load_common_split_data(args, output_dir.parent, modality="audio")
     )
     label_names = list(metadata.get("labels", []))
     label_to_id = metadata.get("label2id", {})
@@ -6860,10 +7078,22 @@ def run_audio_only_baseline(args) -> Path:
     audio = audio.groupby("speaker_id", as_index=False)[feature_cols].mean()
     dataset = cohort.merge(audio, on="speaker_id", how="left", validate="one_to_one")
     missing_audio = int(dataset[feature_cols].isna().all(axis=1).sum())
+    if _demo_cohort_enabled(args):
+        # Speakers with no usable audio row are omitted, not imputed.
+        has_audio = dataset[feature_cols].notna().any(axis=1)
+        keep_audio = set(_speaker_key(dataset.loc[has_audio, "speaker_id"]).dropna())
+        dataset = dataset.loc[has_audio].reset_index(drop=True)
+        train_df, val_df, test_df, outer_folds = _apply_cohort_omission(
+            args, output_dir.parent, "audio", keep_audio, df,
+            train_df, val_df, test_df, outer_folds)
+        missing_audio = 0
     print(
         f"Audio-only data: {len(dataset)} speakers, {len(feature_cols)} features; "
-        f"{missing_audio} speakers have no matched audio row. ASR is used only "
-        "to define the shared cohort and splits, never as a model feature."
+        f"{missing_audio} speakers have no matched audio row. "
+        + ("Cohort and splits come from the demo file (--demo-cohort); speakers "
+           "without audio were omitted." if _demo_cohort_enabled(args) else
+           "ASR is used only to define the shared cohort and splits, never as "
+           "a model feature.")
     )
 
     (output_dir / "label_mapping.json").write_text(
@@ -7586,6 +7816,13 @@ def build_parser() -> argparse.ArgumentParser:
     _add(p, 'output_dir', type=str, required=True)
     _add(p, 'asr_file', type=str, default=None)
     _add(p, 'demo_file', type=str, default=None)
+    _add(p, 'demo_cohort', action='store_true', default=False,
+         help="Define the cohort from the demo file: create/reuse splits from ALL "
+              "demo speakers and omit, per modality, speakers with no data "
+              "(no requested question / no audio row) from train/eval/aggregation. "
+              "--stage audio-only then no longer needs --asr-file.")
+    _add(p, 'demo_speaker_col', type=str, default='speaker_id',
+         help="Speaker-id column in --demo-file (used with --demo-cohort)")
     _add(p, 'target_column', type=str, default='label')
     _add(p, 'task', type=str, default='classification',
          choices=['classification', 'regression'])
@@ -7702,13 +7939,16 @@ def build_parser() -> argparse.ArgumentParser:
          help="Maximum total out-of-fold audio rows to explain with SHAP")
     _add(p, 'subgroup_file', type=str, default=None,
          help="Text file with one Dys speaker_id per line; remaining speakers are Typ")
-    _add(p, 'confidence_bootstrap_repeats', type=int, default=1000,
+    _add(p, 'confidence_bootstrap_repeats', type=int, default=10000,
          help="Speaker-level bootstrap repetitions for 95% confidence intervals")
     _add(p, 'confidence_level', type=float, default=0.95,
          help="Confidence level for OOF metric intervals")
     _add(p, 'fusion_methods', type=str, nargs='+', default=['all'])
     _add(p, 'fusion_novel', type=str, nargs='+', default=['all'])
     _add(p, 'text_index', type=int, default=-1)
+    _add(p, 'min_questions_per_speaker', type=int, default=1,
+        help="Drop speakers who answered fewer than this many "
+        "questions before building the feature table.")
     _add(p, 'frozen_text', action='store_true',
          help="Skip per-question LM fine-tuning; extract embeddings from the "
          "base --model-name checkpoint. Recommended when per-question "
@@ -7760,7 +8000,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.feature_selection_top_n is not None and args.feature_selection_top_n < 1:
             parser.error("--feature-selection-top-n must be >= 1")
 
-    if args.stage in ('all', 'fusion', 'audio-only', 'text-only') and not args.asr_file:
+    if args.demo_cohort and not args.demo_file:
+        parser.error("--demo-cohort requires --demo-file")
+    needs_asr = (args.stage in ('all', 'fusion', 'text-only')
+                 or (args.stage == 'audio-only' and not args.demo_cohort))
+    if needs_asr and not args.asr_file:
         print("❌ An input CSV is required: pass it positionally or via --asr-file")
         return 2
 
@@ -7805,7 +8049,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 if __name__ == "__main__":
     sys.exit(main()) 
 
-'''
+r'''
 
 1. Classification baseline — no embedding reduction
 This is your baseline experiment:
@@ -9348,10 +9592,10 @@ n
 }
 S={s 
 1
-​
+
  ,...,s 
 n
-​
+
  } be a set of speakers, and 
 Q
 =
@@ -9368,10 +9612,10 @@ m
 }
 Q={q 
 1
-​
+
  ,...,q 
 m
-​
+
  } be a set of questions. Each speaker provides responses to multiple questions. We aim to predict a binary disease label 
 y
 s
@@ -9383,7 +9627,7 @@ s
 }
 y 
 s
-​
+
  ∈{0,1} where:
 
 0 = Control
@@ -9397,13 +9641,13 @@ s
 q
 T 
 s,q
-​
+
   and audio features 
 A
 s
 A 
 s
-​
+
  , we learn a fusion function 
 f
 f:
@@ -9429,19 +9673,19 @@ s
 )
 y
 ^
-​
+
   
 s
-​
+
  =f({T 
 s,q
-​
+
  } 
 q∈Q
-​
+
  ,A 
 s
-​
+
  )
 3.2 Dataset and Preprocessing
 Participants: [Number] participants ([Number] disease, [Number] control)
@@ -9527,19 +9771,19 @@ h
 i
 e 
 u
-​
+
  = 
 L
 1
-​
+
   
 i=1
 ∑
 L
-​
+
  h 
 i
-​
+
  
 where 
 h
@@ -9549,7 +9793,7 @@ R
 768
 h 
 i
-​
+
  ∈R 
 768
   is the i-th token embedding.
@@ -9579,24 +9823,24 @@ e
 u
 T 
 s,q
-​
+
  = 
 ∣U 
 s,q
-​
+
  ∣
 1
-​
+
   
 u∈U 
 s,q
-​
+
  
 ∑
-​
+
  e 
 u
-​
+
  
 3.5 Acoustic Feature Extraction
 Features: Speaker-level acoustic features extracted from all utterances:
@@ -9650,16 +9894,16 @@ s
 ]
 X 
 EF
-​
+
  =[T 
 s,1
-​
+
  ,...,T 
 s,m
-​
+
  ,A 
 s
-​
+
  ]
 Late Fusion (LF): Average predictions from separate models:
 
@@ -9685,27 +9929,27 @@ o
 2
 y
 ^
-​
+
   
 LF
-​
+
  = 
 2
 y
 ^
-​
+
   
 text
-​
+
  + 
 y
 ^
-​
+
   
 audio
-​
+
  
-​
+
  
 Model-Based Fusion (MBF): Stacking predictions:
 
@@ -9732,21 +9976,21 @@ o
 ]
 X 
 MBF
-​
+
  =[ 
 y
 ^
-​
+
   
 text
-​
+
  , 
 y
 ^
-​
+
   
 audio
-​
+
  ]
 y
 ^
@@ -9767,16 +10011,16 @@ F
 )
 y
 ^
-​
+
   
 MBF
-​
+
  =f 
 meta
-​
+
  (X 
 MBF
-​
+
  )
 3.7.3 Novel Fusion Approaches
 Confidence-Weighted Fusion (CWF): Weight predictions by inverse entropy [25]:
@@ -9801,17 +10045,17 @@ c
 )
 H 
 m
-​
+
  =− 
 c
 ∑
-​
+
  p 
 m
-​
+
  (c)logp 
 m
-​
+
  (c)
 w
 m
@@ -9823,14 +10067,14 @@ m
 ϵ
 w 
 m
-​
+
  = 
 H 
 m
-​
+
  +ϵ
 1
-​
+
  
 y
 ^
@@ -9851,33 +10095,33 @@ w
 m
 y
 ^
-​
+
   
 CWF
-​
+
  = 
 ∑ 
 m
-​
+
  w 
 m
-​
+
  
 ∑ 
 m
-​
+
  w 
 m
-​
+
   
 y
 ^
-​
+
   
 m
-​
+
  
-​
+
  
 Interaction Stacking (IS): Add cross-modal interactions [32]:
 
@@ -9952,65 +10196,65 @@ o
 ]
 X 
 IS
-​
+
  =[ 
 y
 ^
-​
+
   
 text
-​
+
  , 
 y
 ^
-​
+
   
 audio
-​
+
  , 
 y
 ^
-​
+
   
 text
-​
+
  ⋅ 
 y
 ^
-​
+
   
 audio
-​
+
  ,∣ 
 y
 ^
-​
+
   
 text
-​
+
  − 
 y
 ^
-​
+
   
 audio
-​
+
  ∣, 
 y
 ^
-​
+
   
 text
 2
-​
+
  , 
 y
 ^
-​
+
   
 audio
 2
-​
+
  ]
 Mixture of Experts (MoE): Cluster speakers, train separate experts [26]:
 
@@ -10027,7 +10271,7 @@ x
 )
 g(x)=softmax(W 
 g
-​
+
  x)
 y
 ^
@@ -10053,21 +10297,21 @@ x
 )
 y
 ^
-​
+
   
 MoE
-​
+
  = 
 c=1
 ∑
 C
-​
+
  g 
 c
-​
+
  (x)⋅expert 
 c
-​
+
  (x)
 3.8 Meta-Model Ensemble
 Base Models:
@@ -10098,7 +10342,7 @@ F
 N
 TP+FN
 TP
-​
+
  
 
 Specificity: 
@@ -10111,7 +10355,7 @@ F
 P
 TN+FP
 TN
-​
+
  
 
 Accuracy: 
@@ -10133,7 +10377,7 @@ F
 N
 TP+TN+FP+FN
 TP+TN
-​
+
  
 
 AUC-ROC: Area Under the Receiver Operating Characteristic Curve
@@ -10150,7 +10394,7 @@ Recall
 2⋅ 
 Precision+Recall
 Precision⋅Recall
-​
+
  
 
 Secondary Metrics:
@@ -10165,7 +10409,7 @@ F
 P
 TP+FP
 TP
-​
+
  
 
 NPV: 
@@ -10178,7 +10422,7 @@ F
 N
 TN+FN
 TN
-​
+
  
 
 4.2 Statistical Analysis
