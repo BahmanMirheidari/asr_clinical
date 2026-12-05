@@ -1876,11 +1876,20 @@ def compute_subgroup_metrics(df, args, subgroup_ids=None):
 class SplitManager:
     def __init__(self, splits_dir: Path, task: str, train_frac: float,
                  val_frac: float, test_frac: float, seed: int, n_folds: int = 5,
-                 lenient_roster: bool = False):
+                 lenient_roster: bool = False,
+                 roster_mismatch: str = "error"):     # NEW
+        # roster_mismatch:
+        #   "error" — raise (current default, preserves existing behaviour)
+        #   "drop"  — drop cached speakers not in data; drop new speakers
+        #   "test"  — drop cached speakers not in data; route new speakers to final_test
+        if roster_mismatch not in ("error", "drop", "test"):
+            raise ValueError(f"roster_mismatch must be error/drop/test, "
+                             f"got {roster_mismatch!r}")
+        self.roster_mismatch = roster_mismatch
         # lenient_roster (--demo-cohort): cached splits are the source of truth.
         # Cached speakers with no data in the current modality are omitted
         # instead of raising, and cached split files are never overwritten.
-        self.lenient_roster = bool(lenient_roster)
+        self.lenient_roster = bool(lenient_roster) or (roster_mismatch != "error")
         self.splits_dir = Path(splits_dir)
         self.task = task
         self.train_frac = train_frac
@@ -1962,15 +1971,31 @@ class SplitManager:
                 )
                 if added:
                     cached_sets[-1] = cached_sets[-1] | set(added)
-            if cached_speakers != current_speakers and not self.lenient_roster:
+            if cached_speakers != current_speakers:
                 removed = sorted(cached_speakers - current_speakers)
-                added = sorted(current_speakers - cached_speakers)
-                raise ValueError(
-                    f"Cached split speaker roster differs from current data in "
-                    f"{self.splits_dir}. Missing from current data: {removed[:8]}; "
-                    f"new in current data: {added[:8]}. Use the same cohort or "
-                    "a separate --splits-dir."
-                )
+                added   = sorted(current_speakers - cached_speakers)
+                if self.roster_mismatch == "error":
+                    raise ValueError(
+                        f"Cached split speaker roster differs from current data in "
+                        f"{self.splits_dir}. Missing from current data: {removed[:8]}; "
+                        f"new in current data: {added[:8]}. "
+                        f"Pass --splits-roster-mismatch {{drop,test}} to filter instead."
+                    )
+                print(f"  ⚠️  splits roster mismatch ({self.roster_mismatch}): "
+                      f"{len(removed)} cached speaker(s) absent from data, "
+                      f"{len(added)} data speaker(s) absent from cache.")
+                if removed:
+                    print(f"      dropping (cached, no data): {removed[:8]}"
+                          f"{' …' if len(removed) > 8 else ''}")
+                if added:
+                    print(f"      {'routing to final_test' if self.roster_mismatch == 'test' else 'dropping'} "
+                          f"(data, no cache): {added[:8]}"
+                          f"{' …' if len(added) > 8 else ''}")
+                    if self.roster_mismatch == "test":
+                        cached_sets[-1] = cached_sets[-1] | set(added)
+                # `removed` speakers are excluded at hydration time because
+                # hydration uses df["speaker_id"].isin(cached_set).
+
             hydrated = tuple(
                 df.loc[current_keys.isin(keys)].copy().reset_index(drop=True)
                 for keys in cached_sets
@@ -2055,19 +2080,23 @@ class SplitManager:
                 "exactly one fold."
             )
         unknown = fold_roster - current_speakers
-        if unknown and self.lenient_roster:
-            print(
-                f"  ⚠️ demo-cohort: {len(unknown)} fold speaker(s) have no data "
-                "in this run and are omitted from train/eval/aggregation."
-            )
+        if unknown:
+            if self.roster_mismatch == "error" and not self.lenient_roster:
+                raise ValueError(
+                    "External folds reference speakers absent from current merged "
+                    f"data: {sorted(unknown)[:8]}"
+                )
+            print(f"  ⚠️  splits roster mismatch ({self.roster_mismatch}): "
+                  f"dropping {len(unknown)} fold speaker(s) with no data: "
+                  f"{sorted(unknown)[:8]}")
             fold_roster = fold_roster - unknown
-        elif unknown:
-            raise ValueError(
-                "External folds reference speakers absent from current merged "
-                f"data: {sorted(unknown)[:8]}"
-            )
 
         test_speakers = current_speakers - fold_roster
+        if self.roster_mismatch == "drop" and test_speakers:
+            print(f"  ⚠️  {len(test_speakers)} current-data speaker(s) not in any "
+                  f"fold are being dropped (roster_mismatch=drop).")
+            test_speakers = set()
+
         if test_speakers and self.test_frac == 0:
             print(
                 f"  ⚠️ External folds leave {len(test_speakers)} speaker(s) "
@@ -5997,7 +6026,8 @@ def run_leakage_safe_fusion(args):
     split_mgr = SplitManager(splits_dir, args.task, args.train_frac,
                               args.val_frac, args.test_frac, args.seed,
                               n_folds=args.n_cv_folds,
-                              lenient_roster=_demo_cohort_enabled(args))
+                              lenient_roster=_demo_cohort_enabled(args),
+                              roster_mismatch=("test" if args.demo_cohort else args.splits_roster_mismatch))
     train_df, val_df, test_df = split_mgr.get_final_splits(df)
     if _demo_cohort_enabled(args):
         train_df, val_df, test_df, _ = _apply_cohort_omission(
@@ -7965,6 +7995,15 @@ def build_parser() -> argparse.ArgumentParser:
     _add(p, 'calibrate_regression', action='store_true',
          help="[R6] leave-one-fold-out linear calibration of fusion "
               "predictions (regression only)")
+
+    _add(p,"splits_roster_mismatch",choices=["error", "drop", "test"],
+        default="error",
+        help="Behaviour when cached splits reference speakers not in the current "
+             "data (or vice-versa). 'error' raises (default). 'drop' filters "
+             "both sides down to the intersection. 'test' filters cached side "
+             "down to the intersection and routes unmatched current-data "
+             "speakers to final_test.",
+    )
     return p
 
 
@@ -8049,7 +8088,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 if __name__ == "__main__":
     sys.exit(main()) 
 
-r'''
+'''
 
 1. Classification baseline — no embedding reduction
 This is your baseline experiment:
