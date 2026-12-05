@@ -1352,21 +1352,37 @@ done
 
 a=/mnt/parscratch/users/ac1bm/cchat-22-dec-25-asr/cognocchat-cogno-enh/model-cognomnd--mnt-parscratch-users-ac1bm-cchat-22-dec-25-asr-cognocchat-model-cchatcogno-openai-whisper-large-v3-cv-5-t200.0-m5000-bs4-ev0.1-ws1000-wd0.01-lr1e-05-fold-1-cv-5-t200.0-m2000-bs4-ev0.1-ws100-wd0.025-lr2.5e-06-bpe_drp-0.2-ac_drp-0.1/finetuned_filtered_all.csv
 dir=/mnt/parscratch/users/ac1bm/MND-expr
+c=$dir/leslies-feats/automated-aggr-feats/mnd/combined-7tasks.csv
 cd ~/asr_clinical
 
-for t in 10 20 30 40 50;do
-python feature_selection.py \
-  --input $dir/leslies-feats/automated-aggr-feats/mnd/7-tasks.csv \
-  --asr-file $a \
-  --demo $dir/MND-scores-spkid.csv \
-  --target-col ecas_105 --task classification \
-  --id speaker_id \
-  --splits-dir $dir/splits_asr4/splits-ecas_105 \
-  --train-frac 0.8 --val-frac 0.2 --test-frac 0.0 \
-  --n-cv-folds 5 --seed 42 \
-  --top-k $t --output $dir/leslies-feats/automated-feat-feature-selection-t$t
+ 
 
-d=$dir/leslies-feats/automated-feat-feature-selection-t$t
-awk 'NR==FNR{i++;if(i>1){split($0,a,",");b[a[2]]};next}{j++;k=split($0,a,",");o=a[1];if(j==1){for(q=2;q<=k;q++) if(a[q] in b){o=o","a[q];d[q]}} else {for(q=2;q<=k;q++) if(q in d) o=o","a[q]} print o}' $d/selected_features.csv $dir/leslies-feats/automated-aggr-feats/mnd/7-tasks.csv | tee $d/final_selected.csv
-done
-'''
+for t in 1 2 3 4 6 7 8 9;do
+    python feature_selection.py \
+      --input $c \
+      --asr-file $a \
+      --demo $dir/MND-scores-spkid.csv \
+      --target-col ecas_105 --task classification \
+      --id speaker_id \
+      --splits-dir $dir/splits_asr4/splits-ecas_105 \
+      --train-frac 0.8 --val-frac 0.2 --test-frac 0.0 \
+      --n-cv-folds 5 --seed 42 \
+      --top-k $t --output $dir/leslies-feats/automated-feat-feature-selection-t$t
+
+    python feature_selection.py \
+      --input $c \
+      --asr-file $a \
+      --demo $dir/MND-scores-spkid.csv \
+      --target-col ecas_total --task regression \
+      --id speaker_id \
+      --splits-dir $dir/splits_asr4/splits-ecas_105 \
+      --train-frac 0.8 --val-frac 0.2 --test-frac 0.0 \
+      --n-cv-folds 5 --seed 42 \
+      --top-k $t --output $dir/leslies-feats/automated-feat-feature-selection-regression-t$t
+
+    for d in $dir/leslies-feats/automated-feat-feature-selection-t$t $dir/leslies-feats/automated-feat-feature-selection-regression-t$t;do
+        awk 'NR==FNR{i++;if(i>1){split($0,a,",");b[a[2]]};next}{j++;k=split($0,a,",");o=a[1];if(j==1){for(q=2;q<=k;q++) if(a[q] in b){o=o","a[q];d[q]}} else {for(q=2;q<=k;q++) if(q in d) o=o","a[q]} print o}' $d/selected_features.csv $c | tee $d/final_selected.csv
+    done
+done 
+
+''' 
