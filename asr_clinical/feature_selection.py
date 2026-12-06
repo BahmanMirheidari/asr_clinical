@@ -45,7 +45,6 @@ from sklearn.model_selection import (
     StratifiedShuffleSplit,
 )
 from sklearn.preprocessing import StandardScaler
-from data import load_examples
 
 
 ID_CANDIDATES = {"subject_id", "speaker_id", "id", "participant_id", "subject"}
@@ -273,30 +272,29 @@ def _write_split_rows(path, qef_data, speaker_keys):
     qef_data.loc[keys.isin(speaker_keys)].to_csv(path, index=False)
 
 
-def _load_asr_cohort(args, task):
-    rationale_file = None
-    if args.use_tract:
-        if args.rationale_file is None:
-            raise ValueError("--use-tract requires --rationale-file")
-        rationale_file = str(args.rationale_file)
-    qef_data, metadata = load_examples(
-        asr_file=str(args.asr_file),
-        demo_file=str(args.demo),
-        target_column=args.target_col,
-        task=task,
-        text_mode="question",
-        delimiter=args.delimiter,
-        min_text_chars=args.min_text_chars,
-        filter_questions=None,
-        rationale_file=rationale_file,
-        rationale_column=args.rationale_column,
-    )
-    if "speaker_id" not in qef_data or "label" not in qef_data:
-        raise ValueError(
-            "ASR/demo merge must produce speaker_id and label columns, "
-            "matching question_ensemble_fusion.py."
-        )
-    return qef_data, metadata
+def _demo_cohort(args, id_col, task):
+    """All usable speakers in the demo file (demo-first cohort).
+
+    Needs no ASR file or data.py: a speaker is eligible if it has an ID and a
+    valid target. Used only when the splits-dir has no folds yet.
+    """
+    demo_columns = pd.read_csv(args.demo, nrows=0).columns
+    demo_id = _id_column(demo_columns, args.demo_id or id_col)
+    if args.target_col not in demo_columns:
+        raise ValueError(f"Demo file is missing target column {args.target_col!r}")
+    demo = _read_csv_with_id(args.demo, demo_id)
+    cohort = pd.DataFrame({
+        "speaker_id": demo[demo_id].astype("string").str.strip(),
+        "label": demo[args.target_col],
+    })
+    if task == "regression":
+        cohort["label"] = pd.to_numeric(cohort["label"], errors="coerce")
+    key = _normalise_ids(cohort["speaker_id"])
+    valid = key.notna() & key.ne("") & cohort["label"].notna()
+    print(f"[demo] {int(valid.sum())} usable speakers of {len(cohort)} demo rows")
+    cohort = cohort[valid.to_numpy()].copy()
+    cohort = cohort[~_normalise_ids(cohort["speaker_id"]).duplicated().to_numpy()]
+    return cohort.reset_index(drop=True)
 
 
 def _create_outer_fold_files(splits_dir, qef_data, speaker_table,
@@ -330,24 +328,6 @@ def _read_split_ids(path, id_column="speaker_id"):
     keys = _normalise_ids(values).dropna()
     return set(keys[keys.ne("")].unique())
 
-def _ids_from_splits(splits_dir, fold_dir, fold_files):
-    """Derive CV and test speaker rosters from cached split files."""
-    cv_roster = set()
-    for _, train_path, val_path in fold_files:
-        cv_roster |= _read_split_ids(train_path)
-        cv_roster |= _read_split_ids(val_path)
-
-    final_test = set()
-    ft_path = splits_dir / "final_test.csv"
-    if ft_path.exists():
-        final_test = _read_split_ids(ft_path)
-    else:
-        # Older cache layout: no final_* files, but per-fold test files may exist.
-        for fold_idx, _, _ in fold_files:
-            fp = fold_dir / f"fold{fold_idx}_test.csv"
-            if fp.exists():
-                final_test |= _read_split_ids(fp)
-    return cv_roster, final_test
 
 def _sync_split_rows(path, qef_data, ids):
     """Refresh cached assignments with the current full ASR/demo rows."""
@@ -805,147 +785,61 @@ def run_selection(args):
     if data.empty:
         raise ValueError("No usable labeled rows remain")
 
-    args.splits_dir.mkdir(parents=True, exist_ok=True)
-    fold_dir, existing_folds = _discover_fold_dir(
-        args.splits_dir, required=False
-    )
-    use_existing_splits = bool(existing_folds)
-
-    qef_metadata: Dict = {}
-    if use_existing_splits:
-        cv_roster, final_test_roster = _ids_from_splits(
-            args.splits_dir, fold_dir, existing_folds
-        )
-        if not cv_roster:
-            raise ValueError(
-                f"Existing splits in {fold_dir} contain no CV speakers"
-            )
-        qef_ids = cv_roster | final_test_roster
-        fold_files = existing_folds
-        if args.asr_file is not None:
-            print(
-                f"[splits] using existing folds in {fold_dir}; "
-                "ignoring --asr-file and the ASR speaker cohort"
-            )
-        else:
-            print(f"[splits] using existing folds in {fold_dir}")
-    else:
-        qef_data, qef_metadata = _load_asr_cohort(args, task)
-        qef_speakers = _speaker_table(
-            qef_data, "speaker_id", "label", task
-        )
-        qef_ids = set(qef_speakers["_speaker_key"])
-        fold_dir, fold_files, cv_roster, final_test_roster = _create_shared_splits(
-            args, qef_data, task,
-            fold_dir=fold_dir, fold_files=existing_folds,
-        )
-
     data = data.copy()
     data["_speaker_key"] = _normalise_ids(data[id_col])
     feature_ids = set(data["_speaker_key"].dropna().unique())
-    feature_only = feature_ids - qef_ids
-    qef_without_features = qef_ids - feature_ids
-    print(
-        f"[cohort] eligible={len(qef_ids)} speakers; "
-        f"feature/demo labeled={len(feature_ids)}; "
-        f"matched={len(feature_ids & qef_ids)}; "
-        f"feature-only/excluded from shared folds={len(feature_only)}; "
-        f"eligible speakers without feature rows={len(qef_without_features)}"
-    )
-    if feature_only:
-        statuses = qef_metadata.get("speaker_status", {}) if qef_metadata else {}
-        status_by_key = {
-            str(speaker).strip().casefold(): status
-            for speaker, status in statuses.items()
-        }
-        reasons = Counter(
-            status_by_key.get(speaker, "not_in_asr_demo_cohort")
-            for speaker in feature_only
-        )
-        print(
-            "[cohort] feature-only exclusion reasons: "
-            f"{dict(reasons)}; examples={sorted(feature_only)[:8]}"
-        )
-    if qef_without_features:
-        print(
-            "[warn] these eligible speakers have no feature rows; "
-            f"examples={sorted(qef_without_features)[:8]}"
-        )
 
-    fold_dir, fold_files = _discover_fold_dir(args.splits_dir)
-    print(f"[io] using shared speaker folds from {fold_dir}")
-    if args.n_cv_folds is None:
+    args.splits_dir.mkdir(parents=True, exist_ok=True)
+    fold_dir, fold_files = _discover_fold_dir(args.splits_dir, required=False)
+    cached_fold_ids = {}
+    if fold_files:
+        # Existing splits-dir: use it exactly as it is. No cohort/roster
+        # validation, nothing is rewritten.
+        print(f"[splits] using existing folds in {fold_dir} as-is (not validated)")
+        if args.n_cv_folds is not None and args.n_cv_folds != len(fold_files):
+            print(f"[warn] --n-cv-folds={args.n_cv_folds} ignored; "
+                  f"using the {len(fold_files)} cached folds")
         args.n_cv_folds = len(fold_files)
-    if len(fold_files) != args.n_cv_folds:
-        raise ValueError(
-            f"Found {len(fold_files)} folds in {fold_dir}, but "
-            f"--n-cv-folds={args.n_cv_folds}. Use the cached fold count or "
-            "a separate --splits-dir."
+        expected_roster = set()
+        for fold_idx, train_path, val_path in fold_files:
+            train_ids = _read_split_ids(train_path, args.split_id_column)
+            val_ids = _read_split_ids(val_path, args.split_id_column)
+            if train_ids & val_ids:
+                print(f"[warn] fold {fold_idx}: train/val speaker overlap "
+                      f"(not checked further): {sorted(train_ids & val_ids)[:8]}")
+            cached_fold_ids[fold_idx] = (train_ids, val_ids)
+            expected_roster |= train_ids | val_ids
+        final_test_roster = set()
+        final_test_path = args.splits_dir / "final_test.csv"
+        if final_test_path.is_file():
+            final_test_roster = _read_split_ids(final_test_path) - expected_roster
+    else:
+        # No folds yet: create them from ALL demo speakers.
+        cohort = _demo_cohort(args, id_col, task)
+        fold_dir, fold_files, expected_roster, final_test_roster = _create_shared_splits(
+            args, cohort, task, fold_dir=None, fold_files=[]
         )
-    available = set(data["_speaker_key"].dropna().unique())
+        fold_dir, fold_files = _discover_fold_dir(args.splits_dir)
+        print(f"[io] created speaker folds in {fold_dir}")
+        for fold_idx, train_path, val_path in fold_files:
+            cached_fold_ids[fold_idx] = (_read_split_ids(train_path),
+                                         _read_split_ids(val_path))
+    qef_ids = expected_roster | final_test_roster
+    available = feature_ids
+    feature_only = feature_ids - qef_ids
+    print(
+        f"[cohort] split speakers={len(qef_ids)} (CV={len(expected_roster)}, "
+        f"final-test={len(final_test_roster)}); feature speakers={len(feature_ids)}; "
+        f"matched={len(feature_ids & qef_ids)}; "
+        f"feature-only (not in splits, ignored)={len(feature_only)}; "
+        f"split speakers without feature rows (omitted)="
+        f"{len(qef_ids - feature_ids)}"
+    )
     args.output.mkdir(parents=True, exist_ok=True)
 
     fold_summaries = []
     selected_by_fold: Dict[int, List[str]] = {}
     ranks_by_fold: Dict[int, Dict[str, Dict[str, int]]] = {}
-    cached_fold_ids = {}
-    expected_roster = None
-    validation_seen = Counter()
-    for fold_idx, train_path, val_path in fold_files:
-        train_ids, val_ids = _load_fold_ids(
-            train_path, val_path, args.split_id_column
-        )
-        roster = train_ids | val_ids
-        if expected_roster is None:
-            expected_roster = roster
-        elif roster != expected_roster:
-            raise ValueError(
-                f"Fold {fold_idx} has a different train/validation speaker "
-                "roster from the other folds"
-            )
-        if train_ids != roster - val_ids:
-            raise ValueError(f"Fold {fold_idx} train speakers are not the val complement")
-        validation_seen.update(val_ids)
-        cached_fold_ids[fold_idx] = (train_ids, val_ids)
-    if expected_roster is None or set(validation_seen) != expected_roster:
-        raise ValueError("Validation folds do not cover a consistent speaker roster")
-    repeated_validation = [speaker for speaker, count in validation_seen.items()
-                           if count != 1]
-    if repeated_validation:
-        raise ValueError(
-            "Each speaker must appear in validation exactly once across folds; "
-            f"violations include {repeated_validation[:8]}"
-        )
-    final_paths = [args.splits_dir / f"final_{part}.csv"
-                   for part in ("train", "val", "test")]
-    final_presence = [path.exists() for path in final_paths]
-    if any(final_presence) and not all(final_presence):
-        raise ValueError(
-            f"Incomplete final split cache in {args.splits_dir}; refusing "
-            "to use ambiguous split assignments."
-        )
-    if all(final_presence):
-        final_sets = []
-        for path in final_paths:
-            columns = pd.read_csv(path, nrows=0).columns
-            if "speaker_id" not in columns:
-                raise ValueError(f"Cached split {path} lacks speaker_id")
-            ids = pd.read_csv(path, usecols=["speaker_id"],
-                              dtype={"speaker_id": "string"})
-            final_sets.append(set(_normalise_ids(ids["speaker_id"]).dropna()))
-        if final_sets[0] | final_sets[1] != expected_roster:
-            raise ValueError(
-                "CV fold roster differs from final_train/final_val in "
-                f"{args.splits_dir}; do not mix split caches."
-            )
-        if final_sets[2] != final_test_roster:
-            raise ValueError("final_test.csv differs from the ASR-derived split roster")
-
-    print(
-        f"[cohort] shared CV roster={len(expected_roster)} speakers; "
-        f"final-test roster={len(final_test_roster)} speakers; "
-        f"feature rows available for CV={len(expected_roster & available)}"
-    )
 
     for fold_idx, train_path, val_path in fold_files:
         train_ids, val_ids = cached_fold_ids[fold_idx]
@@ -1085,10 +979,9 @@ def run_selection(args):
     summary = {
         "config": {
             "input": str(args.input),
-            "asr_file": str(args.asr_file),
             "demo": str(args.demo),
             "splits_dir": str(fold_dir),
-            "asr_demo_eligible_speakers": len(qef_ids),
+            "split_speakers": len(qef_ids),
             "feature_demo_speakers": len(feature_ids),
             "matched_feature_speakers": len(feature_ids & qef_ids),
             "shared_cv_speakers": len(expected_roster),
@@ -1104,10 +997,6 @@ def run_selection(args):
             "seed": args.seed,
             "fit_scope": "fold_train_speakers_only",
             "validation_used_for_feature_ranking": False,
-            "split_source": (
-                "existing_splits" if use_existing_splits else "asr_derived"
-            ),
-            "asr_file_ignored": bool(use_existing_splits and args.asr_file is not None),
         },
         "folds": fold_summaries,
         "outputs": {
@@ -1208,7 +1097,7 @@ def build_parser():
     parser.add_argument("--input", type=Path, required=True,
                         help="CSV with one or more numeric feature columns")
     parser.add_argument("--asr-file", type=Path, default=None,
-                        help="ASR transcript used by QEF to define the shared cohort")
+                        help="Ignored (kept for old command lines); cohort comes from --demo")
     parser.add_argument("--demo", type=Path, default=None,
                         help="CSV with speaker ID and target")
     parser.add_argument("--delimiter", default=";",
@@ -1274,30 +1163,8 @@ def main(argv=None):
         parser.error("--demo is required in selection mode")
     if not args.demo.is_file():
         parser.error(f"--demo does not exist: {args.demo}")
-    
-    splits_exist = False
-    for d in (args.splits_dir, args.splits_dir / "cv_non_test"):
-        if d.exists() and any(d.glob("fold*_train.csv")):
-            splits_exist = True
-            break
-
-    if splits_exist:
-        if args.asr_file is not None:
-            print("[splits] existing folds found; --asr-file will be ignored")
-    else:
-        if args.asr_file is None:
-            parser.error(
-                "--asr-file is required when --splits-dir has no existing folds"
-            )
-        if not args.asr_file.is_file():
-            parser.error(f"--asr-file does not exist: {args.asr_file}")
-
     if args.min_text_chars < 0:
         parser.error("--min-text-chars must be >= 0")
-    if args.rationale_file is not None and not args.rationale_file.is_file():
-        parser.error(f"--rationale-file does not exist: {args.rationale_file}")
-    if args.use_tract and args.rationale_file is None and not splits_exist:
-        parser.error("--use-tract requires --rationale-file")
     if args.splits_dir is None:
         parser.error("--splits-dir is required in selection mode")
     if args.split_id_column != "speaker_id":
@@ -1316,6 +1183,7 @@ def main(argv=None):
 
 if __name__ == "__main__":
     raise SystemExit(main())
+
 ''' 
 a=/mnt/parscratch/users/ac1bm/cchat-22-dec-25-asr/cognocchat-cogno-enh/model-cognomnd--mnt-parscratch-users-ac1bm-cchat-22-dec-25-asr-cognocchat-model-cchatcogno-openai-whisper-large-v3-cv-5-t200.0-m5000-bs4-ev0.1-ws1000-wd0.01-lr1e-05-fold-1-cv-5-t200.0-m2000-bs4-ev0.1-ws100-wd0.025-lr2.5e-06-bpe_drp-0.2-ac_drp-0.1/finetuned_filtered_all.csv
 dir=/mnt/parscratch/users/ac1bm/MND-expr
