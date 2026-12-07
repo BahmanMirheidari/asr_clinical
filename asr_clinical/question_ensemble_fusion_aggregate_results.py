@@ -3056,7 +3056,7 @@ def plot_robustness_summary_all_patients(df, output_dir, config,
     if not df.empty:
         task_df = df[df['Task'] == task_type]
         if not task_df.empty:
-            metrics = (['macro_f1', 'sensitivity', 'specificity',
+            metrics = (['macro_f1', 'sensitivity', 'specificity',  
                         'balanced_accuracy', 'roc_auc']
                        if task_type == 'classification'
                        else ['rmse', 'r2'])
