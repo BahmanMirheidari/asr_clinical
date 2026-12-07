@@ -46,9 +46,12 @@ from scipy.stats import ttest_rel, wilcoxon, ttest_ind, linregress, pearsonr
 from scipy.stats import rankdata
 import argparse
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field 
+from scipy.stats import (ttest_rel, wilcoxon, ttest_ind, linregress,
+                         pearsonr, rankdata, ttest_1samp)
 import warnings
 warnings.filterwarnings('ignore')
+
 
 try:
     plt.style.use('seaborn-v0_8-whitegrid')
@@ -2227,8 +2230,660 @@ def bootstrap_ci(data: np.ndarray, n_iterations: int = 1000,
 #  ABLATION ANALYSIS
 # =======================================================================
 
-def perform_ablation_analysis_all_patients(df, config, task_type='classification',
-                                           verbose=True):
+
+# =======================================================================
+#  SHARED HELPERS FOR ALL ABLATION PATHS
+# =======================================================================
+
+def _is_base_learner(method_key: Any) -> bool:
+    """Single non-baseline, non-ensemble fusion method (early, late, ...)."""
+    if method_key is None or not isinstance(method_key, str):
+        return False
+    if is_ensemble_method(method_key):
+        return False
+    if is_baseline_method(method_key):
+        return False
+    return True
+
+
+def _align_by_ids(ref_ids, other_ids) -> Optional[np.ndarray]:
+    """Return indices into other_ids aligned with ref_ids order, or None."""
+    ref_ids   = [str(x) for x in ref_ids]
+    other_ids = [str(x) for x in other_ids]
+    idx_map = {}
+    for i, oid in enumerate(other_ids):
+        idx_map.setdefault(oid, i)      # keep FIRST occurrence, deterministic
+    if len(idx_map) != len(set(ref_ids)):
+        return None
+    try:
+        return np.array([idx_map[rid] for rid in ref_ids], dtype=int)
+    except KeyError:
+        return None
+
+
+def _score_predictions(y_true, y_pred, y_prob, task_type, metric_name):
+    """Score a set of aligned predictions on a single named metric."""
+    y_true = np.asarray(y_true, dtype=float)
+    y_pred = np.asarray(y_pred, dtype=float)
+    valid  = np.isfinite(y_true) & np.isfinite(y_pred)
+    y_true = y_true[valid]; y_pred = y_pred[valid]
+    if y_prob is not None:
+        y_prob = np.asarray(y_prob, dtype=float)[valid]
+
+    if task_type == 'regression':
+        metrics = _regression_metrics(y_true, y_pred, '')
+    else:
+        y_true_int = np.round(y_true).astype(int)
+        is_prob = (len(y_pred) > 0
+                   and np.all((y_pred >= 0) & (y_pred <= 1))
+                   and not np.all(np.isin(y_pred, [0, 1])))
+        if is_prob:
+            y_pred_int = (y_pred >= 0.5).astype(int)
+            if y_prob is None:
+                y_prob = y_pred
+        else:
+            y_pred_int = np.round(y_pred).astype(int)
+        metrics = _classification_metrics(y_true_int, y_pred_int, y_prob, '')
+    return float(metrics.get(metric_name, np.nan))
+
+
+# =======================================================================
+#  COMBINERS (used by the meta-fusion ablation)
+# =======================================================================
+
+def _combine_voting(preds, probs, scores, y_true, task):
+    if task == 'regression':
+        return np.mean(preds, axis=0)
+    return (np.mean(preds, axis=0) >= 0.5).astype(int)
+
+
+def _combine_probability_average(preds, probs, scores, y_true, task):
+    if task == 'regression' or probs is None:
+        return np.mean(preds, axis=0)
+    return np.mean(probs, axis=0)
+
+
+def _combine_best_single(preds, probs, scores, y_true, task):
+    names = list(scores.keys())
+    vals  = np.array([scores[n] for n in names], dtype=float)
+    if task == 'regression':
+        best = names[int(np.argmin(vals))]
+    else:
+        best = names[int(np.argmax(vals))]
+    return preds[best]
+
+
+def _combine_weighted_by_score(preds, probs, scores, y_true, task):
+    names = list(scores.keys())
+    vals  = np.array([scores[n] for n in names], dtype=float)
+    if task == 'regression':
+        w = 1.0 / np.clip(vals, 1e-9, None)
+    else:
+        w = np.clip(vals, 0.0, None)
+    if w.sum() == 0:
+        w = np.ones_like(w)
+    w   = w / w.sum()
+    arr = np.array([preds[n] for n in names], dtype=float)
+    return np.sum(arr * w[:, None], axis=0)
+
+
+def _combine_stacking_crossfit(preds, probs, scores, y_true, task, n_folds=5):
+    """Cross-fitted linear/logistic combiner (avoids in-sample optimism)."""
+    try:
+        from sklearn.linear_model import LinearRegression, LogisticRegression
+        from sklearn.model_selection import KFold
+    except ImportError:
+        return _combine_probability_average(preds, probs, scores, y_true, task)
+
+    names = list(preds.keys())
+    X = (np.array([probs[n] for n in names]).T
+         if all(probs.get(n) is not None for n in names)
+         else np.array([preds[n] for n in names]).T)
+    y = np.asarray(y_true, dtype=float)
+    n = len(y)
+    out = np.zeros(n)
+    kf = KFold(n_splits=min(n_folds, max(2, n // 5)),
+               shuffle=True, random_state=42)
+    for tr, te in kf.split(X):
+        if task == 'regression':
+            m = LinearRegression().fit(X[tr], y[tr])
+            out[te] = m.predict(X[te])
+        else:
+            m = LogisticRegression(max_iter=2000).fit(X[tr], y[tr])
+            out[te] = m.predict_proba(X[te])[:, 1]
+    return out
+
+
+_COMBINERS = {
+    'voting':            _combine_voting,
+    'average':           _combine_probability_average,
+    'weighted':          _combine_weighted_by_score,
+    'stacking':          _combine_stacking_crossfit,
+    'best':              _combine_best_single,
+}
+
+
+def _combiner_from_method_key(method_key: str) -> str:
+    """Map a method_key to the combiner used to reconstruct it."""
+    ml = str(method_key).lower()
+    if 'voting'  in ml: return 'voting'
+    if 'average' in ml: return 'average'
+    if 'weighted' in ml: return 'weighted'
+    if 'stacking' in ml or 'stacked' in ml: return 'stacking'
+    if 'best'    in ml: return 'best'
+    return 'voting'   # default fallback
+
+
+# =======================================================================
+#  PREDICTION LOADING (per anchor model)
+# =======================================================================
+
+def _load_base_learner_predictions(experiments, model_name, task_type,
+                                   metric_name):
+    """Load + ID-align all base-learner OOF files for one model."""
+    model_data = experiments.get(model_name, {})
+    base_keys = [k.replace('predictions_', '')
+                 for k in model_data if k.startswith('predictions_')
+                 and _is_base_learner(k.replace('predictions_', ''))]
+    if len(base_keys) < 2:
+        return None
+
+    loaded = {}
+    for method in base_keys:
+        entry = model_data.get(f'predictions_{method}', {})
+        pred_file = entry.get('predictions_file')
+        if pred_file is None or not Path(pred_file).exists():
+            continue
+        df = load_predictions_file(Path(pred_file))
+        if df is None or df.empty:
+            continue
+        df = _inject_speaker_ids(df, entry.get('dir'))
+        obs_col, pred_col, id_col, prob_col = _detect_prediction_columns(df)
+        if obs_col is None or pred_col is None or id_col is None:
+            continue
+        loaded[method] = {
+            'y_true': pd.to_numeric(df[obs_col], errors='coerce').values,
+            'y_pred': pd.to_numeric(df[pred_col], errors='coerce').values,
+            'y_prob': (pd.to_numeric(df[prob_col], errors='coerce').values
+                       if prob_col else None),
+            'ids':    df[id_col].astype(str).values,
+        }
+    if len(loaded) < 2:
+        return None
+
+    canonical_method = max(
+        loaded, key=lambda m: int(np.isfinite(loaded[m]['y_true']).sum()))
+    canon = loaded[canonical_method]
+    canon_ids  = canon['ids']
+    y_true     = canon['y_true'].astype(float)
+
+    aligned_preds, aligned_probs, scores = {}, {}, {}
+    for method, data in loaded.items():
+        idx = _align_by_ids(canon_ids, data['ids'])
+        if idx is None:
+            print(f"    ✗ {method}: cannot align to {canonical_method} — skipped")
+            continue
+        aligned_preds[method] = data['y_pred'][idx].astype(float)
+        aligned_probs[method] = (data['y_prob'][idx].astype(float)
+                                 if data['y_prob'] is not None else None)
+        scores[method] = _score_predictions(
+            y_true, aligned_preds[method], aligned_probs[method],
+            task_type, metric_name)
+
+    if len(aligned_preds) < 2:
+        return None
+
+    return {
+        'preds':  aligned_preds,
+        'probs':  aligned_probs,
+        'y_true': y_true,
+        'ids':    canon_ids,
+        'scores': scores,
+    }
+
+
+def _load_actual_ensemble_score(experiments, model_name, canon_ids,
+                                canon_ytrue, task_type, metric_name,
+                                ensemble_key_candidates):
+    """Score the actual ensemble prediction file(s), ID-aligned to canon_ids."""
+    model_data = experiments.get(model_name, {})
+    for key in ensemble_key_candidates:
+        entry = model_data.get(key)
+        if not entry:
+            continue
+        pred_file = entry.get('predictions_file')
+        if pred_file is None or not Path(pred_file).exists():
+            continue
+        df = load_predictions_file(Path(pred_file))
+        if df is None or df.empty:
+            continue
+        df = _inject_speaker_ids(df, entry.get('dir'))
+        obs_col, pred_col, id_col, prob_col = _detect_prediction_columns(df)
+        if obs_col is None or pred_col is None:
+            continue
+
+        if id_col is not None:
+            idx = _align_by_ids(canon_ids, df[id_col].astype(str).values)
+            if idx is None:
+                continue
+            y_true = pd.to_numeric(df[obs_col], errors='coerce').values[idx]
+            y_pred = pd.to_numeric(df[pred_col], errors='coerce').values[idx]
+            y_prob = (pd.to_numeric(df[prob_col], errors='coerce').values[idx]
+                      if prob_col else None)
+        else:
+            other = pd.to_numeric(df[obs_col], errors='coerce').values.astype(float)
+            a = np.nan_to_num(canon_ytrue, nan=-999.0)
+            b = np.nan_to_num(other, nan=-999.0)
+            if not np.array_equal(a, b):
+                continue
+            y_true, y_pred = other, pd.to_numeric(
+                df[pred_col], errors='coerce').values
+            y_prob = (pd.to_numeric(df[prob_col], errors='coerce').values
+                      if prob_col else None)
+
+        score = _score_predictions(y_true, y_pred, y_prob,
+                                   task_type, metric_name)
+        return score, key.replace('predictions_', '')
+    return None, None
+
+
+# =======================================================================
+#  ANCHOR SELECTION
+# =======================================================================
+
+def _select_anchor_system(df: pd.DataFrame, task_type: str,
+                          config: ExperimentConfig) -> Tuple[Optional[str],
+                                                             Optional[str]]:
+    """Pick the best (model, method) by the ranking metric."""
+    task_df = df[df['Task'] == task_type].copy()
+    if task_df.empty:
+        return None, None
+
+    metric = (config.ranking_metric_classification
+              if task_type == 'classification'
+              else config.ranking_metric_regression)
+    if metric not in task_df.columns:
+        return None, None
+
+    task_df[metric] = pd.to_numeric(task_df[metric], errors='coerce')
+    task_df = task_df[task_df[metric].notna()]
+
+    if task_type == 'regression':
+        task_df = task_df[task_df[metric].apply(
+            lambda v: is_plausible_regression_metric(v, metric))]
+    if task_df.empty:
+        return None, None
+
+    # Rank by (Model, Method) cell
+    if task_type == 'classification':
+        idx = task_df[metric].idxmax()
+    else:
+        idx = task_df[metric].idxmin()
+    row = task_df.loc[idx]
+    return row['Model'], row['Method']
+
+
+# =======================================================================
+#  META-FUSION ABLATION  (LOO over the base fusions it combines)
+# =======================================================================
+
+def _ablate_meta_fusion(experiments, config, output_dir, task_type,
+                        anchor_model, anchor_method):
+    metric = (config.ranking_metric_classification
+              if task_type == 'classification'
+              else config.ranking_metric_regression)
+    higher_is_better = (task_type == 'classification')
+
+    combiner_name = _combiner_from_method_key(anchor_method)
+
+    print(f"\n{'='*70}")
+    print(f"META-FUSION ABLATION")
+    print(f"  Anchor system : {anchor_model}  /  {anchor_method}")
+    print(f"  Combiner      : {combiner_name}")
+    print(f"  Components    : the base fusion methods it combines")
+    print(f"  Metric        : {metric} "
+          f"({'higher' if higher_is_better else 'lower'} is better)")
+    print(f"{'='*70}")
+
+    loaded = _load_base_learner_predictions(
+        experiments, anchor_model, task_type, metric)
+    if loaded is None:
+        print(f"  ✗ Fewer than 2 aligned base learners — cannot ablate.")
+        return {}
+
+    preds, probs, y_true = loaded['preds'], loaded['probs'], loaded['y_true']
+    ids, base_scores     = loaded['ids'], loaded['scores']
+    names = list(preds.keys())
+
+    # ---- Full ensemble: reconstruct + validate against actual file ----
+    comb_fn = _COMBINERS[combiner_name]
+    full_pred = comb_fn(preds, {n: probs.get(n) for n in names},
+                        base_scores, y_true, task_type)
+    full_score_recon = _score_predictions(
+        y_true, full_pred, None, task_type, metric)
+
+    actual_score, actual_key = _load_actual_ensemble_score(
+        experiments, anchor_model, ids, y_true, task_type, metric,
+        ensemble_key_candidates=[
+            f'predictions_{anchor_method}',
+            'predictions_ensemble_voting',
+            'predictions_ensemble_average',
+            'predictions_ensemble_weighted',
+            'predictions_ensemble_stacking',
+        ])
+
+    agreement = (abs(full_score_recon - actual_score) < 1e-3
+                 if actual_score is not None else None)
+    reference_score = actual_score if actual_score is not None else full_score_recon
+    reference_source = (f'actual:{actual_key}' if actual_score is not None
+                        else 'reconstructed')
+
+    print(f"\n  Base learners ({len(names)}):")
+    for n in names:
+        print(f"    {n:<32s} standalone {metric}={base_scores[n]:.4f}")
+    print(f"\n  Reconstructed full ensemble : {full_score_recon:.4f}")
+    if actual_score is not None:
+        print(f"  Actual ensemble file        : {actual_score:.4f}"
+              f"  (agreement={'✓' if agreement else '⚠'})")
+    print(f"  → Reference for Δ           : {reference_score:.4f} "
+          f"({reference_source})")
+
+    # ---- LOO over base learners ----
+    rows = []
+    for drop in names:
+        keep = [n for n in names if n != drop]
+        if len(keep) == 0:
+            continue
+        loo_pred = comb_fn(
+            {n: preds[n] for n in keep},
+            {n: probs.get(n) for n in keep},
+            base_scores, y_true, task_type)
+        loo_score = _score_predictions(
+            y_true, loo_pred, None, task_type, metric)
+        delta = (reference_score - loo_score) if higher_is_better \
+                else (loo_score - reference_score)
+        rows.append({
+            'Anchor_Model':      anchor_model,
+            'Anchor_Method':     anchor_method,
+            'Combiner':          combiner_name,
+            'Dropped_Component': drop,
+            'Full_Score':        reference_score,
+            'LOO_Score':         loo_score,
+            'Delta':             delta,
+            'Contributes_Positively': delta > 0,
+            'N_Remaining':       len(keep),
+            'Metric':            metric,
+            'Reference_Source':  reference_source,
+        })
+
+    loo_df = pd.DataFrame(rows)
+    if not loo_df.empty:
+        loo_df = loo_df.sort_values('Delta', ascending=False).reset_index(drop=True)
+        loo_df.to_csv(
+            output_dir / f'ablation_meta_fusion_{task_type}.csv', index=False)
+        _plot_meta_fusion_ablation(loo_df, anchor_model, anchor_method,
+                                   reference_score, combiner_name,
+                                   metric, config, output_dir, task_type)
+
+    systems_df = pd.DataFrame([{
+        'Anchor_Model':            anchor_model,
+        'Anchor_Method':           anchor_method,
+        'Combiner':                combiner_name,
+        'N_Components':            len(names),
+        'Components':              ';'.join(names),
+        'Reconstructed_Score':     full_score_recon,
+        'Actual_Ensemble_Score':   actual_score,
+        'Agreement_<1e-3':         agreement,
+        'Reference_Score':         reference_score,
+        'Reference_Source':        reference_source,
+        'Metric':                  metric,
+    }])
+    systems_df.to_csv(
+        output_dir / f'ablation_meta_fusion_system_{task_type}.csv', index=False)
+
+    return {'anchor_model': anchor_model, 'anchor_method': anchor_method,
+            'reference_score': reference_score,
+            'reference_source': reference_source,
+            'systems': systems_df, 'loo': loo_df}
+
+
+# =======================================================================
+#  NORMAL-FUSION ABLATION  (modality ablation via unimodal baselines)
+# =======================================================================
+
+def _ablate_normal_fusion(df, experiments, config, output_dir, task_type,
+                          anchor_model, anchor_method):
+    """For a normal fusion (early/late/confidence/...), the components are
+    the input modalities (text vs audio/clinical). The exact 'fusion minus
+    modality' system cannot be retrained from OOF files, so the unimodal
+    baseline on the remaining modality is used as an approximation."""
+    metric = (config.ranking_metric_classification
+              if task_type == 'classification'
+              else config.ranking_metric_regression)
+    higher_is_better = (task_type == 'classification')
+
+    print(f"\n{'='*70}")
+    print(f"NORMAL-FUSION ABLATION (modality ablation, approximate)")
+    print(f"  Anchor system : {anchor_model}  /  {anchor_method}")
+    print(f"  Components    : input modalities (text / audio-or-clinical)")
+    print(f"  Proxy for 'fusion minus modality' = unimodal baseline")
+    print(f"  ⚠ Approximation: the fusion head is not retrained; baselines")
+    print(f"    ('audio_only' / 'text_only') stand in for the retrained")
+    print(f"    single-modality fusion.")
+    print(f"{'='*70}")
+
+    sub = df[(df['Task'] == task_type)
+             & (df['Model'] == anchor_model)]
+    full_rows = sub[sub['Method'] == anchor_method]
+    if full_rows.empty:
+        print(f"  ✗ No row for {anchor_model} / {anchor_method}")
+        return {}
+    full_score = pd.to_numeric(
+        full_rows[metric], errors='coerce').dropna()
+    if full_score.empty:
+        print(f"  ✗ No {metric} for {anchor_model} / {anchor_method}")
+        return {}
+    full_score = float(full_score.mean())
+
+    # Locate modality proxies on the same model
+    audio_row = sub[sub['Method'].apply(is_clinical_feature_only)]
+    text_row  = sub[sub['Method'].apply(is_text_embedding_only)]
+    audio_score = (float(pd.to_numeric(audio_row[metric], errors='coerce')
+                         .dropna().mean())
+                   if not audio_row.empty else np.nan)
+    text_score  = (float(pd.to_numeric(text_row[metric], errors='coerce')
+                         .dropna().mean())
+                   if not text_row.empty else np.nan)
+
+    print(f"\n  Full fusion           : {full_score:.4f}  ({anchor_method})")
+    print(f"  Audio/clinical only   : {audio_score:.4f}  (proxy for "
+          f"'fusion minus text')")
+    print(f"  Text only             : {text_score:.4f}  (proxy for "
+          f"'fusion minus audio/clinical')")
+
+    if higher_is_better:
+        delta_audio = full_score - audio_score
+        delta_text  = full_score - text_score
+    else:
+        delta_audio = audio_score - full_score
+        delta_text  = text_score  - full_score
+
+    rows = [
+        {
+            'Anchor_Model':           anchor_model,
+            'Anchor_Method':          anchor_method,
+            'Ablated_Modality':       'text',
+            'Proxy_Method':           'Audio/Clinical-Only',
+            'Full_Score':             full_score,
+            'Ablated_Score':          audio_score,
+            'Delta':                  delta_audio,
+            'Contributes_Positively': delta_audio > 0,
+            'Approximate':            True,
+            'Metric':                 metric,
+        },
+        {
+            'Anchor_Model':           anchor_model,
+            'Anchor_Method':          anchor_method,
+            'Ablated_Modality':       'audio_or_clinical',
+            'Proxy_Method':           'Text-Embedding-Only',
+            'Full_Score':             full_score,
+            'Ablated_Score':          text_score,
+            'Delta':                  delta_text,
+            'Contributes_Positively': delta_text > 0,
+            'Approximate':            True,
+            'Metric':                 metric,
+        },
+    ]
+    df_out = pd.DataFrame(rows)
+    df_out.to_csv(
+        output_dir / f'ablation_normal_fusion_{task_type}.csv', index=False)
+
+    _plot_normal_fusion_ablation(
+        df_out, anchor_model, anchor_method, full_score, metric,
+        config, output_dir, task_type)
+
+    return {'anchor_model': anchor_model, 'anchor_method': anchor_method,
+            'full_score': full_score, 'ablations': df_out,
+            'approximate': True}
+
+
+# =======================================================================
+#  DISPATCHER
+# =======================================================================
+
+def run_model_ablation(df: pd.DataFrame, experiments: Dict,
+                       config: ExperimentConfig, output_dir: Path,
+                       task_type: str = 'classification'):
+    """Select the anchor (model, method) and run the correct ablation:
+
+    - meta-fusion → LOO over the base fusion methods it combines
+    - normal fusion → modality ablation via unimodal baselines (approximate)
+    - baseline → not ablatable (returns {})
+    """
+    anchor_model, anchor_method = _select_anchor_system(df, task_type, config)
+    if anchor_model is None or anchor_method is None:
+        print(f"\n⚠ No anchor system found for {task_type} — ablation skipped.")
+        return {}
+
+    print(f"\n{'='*70}")
+    print(f"ANCHOR SELECTION ({task_type})")
+    print(f"  Best model  : {anchor_model}")
+    print(f"  Best method : {anchor_method}")
+    print(f"{'='*70}")
+
+    if is_ensemble_method(anchor_method):
+        return _ablate_meta_fusion(
+            experiments, config, output_dir, task_type,
+            anchor_model, anchor_method)
+    if is_baseline_method(anchor_method):
+        print(f"  ⚠ Anchor method '{anchor_method}' is a unimodal baseline.")
+        print(f"    Nothing to ablate.")
+        return {}
+    return _ablate_normal_fusion(
+        df, experiments, config, output_dir, task_type,
+        anchor_model, anchor_method)
+
+
+# =======================================================================
+#  PLOTS
+# =======================================================================
+
+def _plot_meta_fusion_ablation(loo_df, model, method, ref_score,
+                               combiner_name, metric, config,
+                               output_dir, task_type):
+    metric_label = config.metric_labels.get(metric, metric.upper())
+    d = loo_df.sort_values('Delta').reset_index(drop=True)
+    y = np.arange(len(d))
+    colors = ['#2ECC71' if c else '#E74C3C'
+              for c in d['Contributes_Positively']]
+
+    fig, ax = plt.subplots(figsize=(7, max(3.0, 0.32 * len(d) + 1.2)))
+    bars = ax.barh(y, d['Delta'], color=colors, edgecolor='black',
+                   linewidth=0.5, alpha=0.88, height=0.68)
+    pad = max(0.01, 0.03 * d['Delta'].abs().max())
+    for bar, v in zip(bars, d['Delta']):
+        ha = 'left' if v >= 0 else 'right'
+        off = pad if v >= 0 else -pad
+        ax.text(bar.get_width() + off,
+                bar.get_y() + bar.get_height() / 2,
+                f'{v:+.3f}', va='center', ha=ha, fontsize=7)
+    ax.axvline(0, color='black', linewidth=0.8)
+    ax.set_yticks(y)
+    ax.set_yticklabels(d['Dropped_Component'], fontsize=8)
+    ax.set_xlabel(f'Δ{metric_label} when component is dropped '
+                  f'(vs same system, full ensemble)', fontsize=8)
+    ax.set_title(f'Meta-fusion ablation — {model} / {method}\n'
+                 f'combiner={combiner_name}, full {metric_label}={ref_score:.3f}',
+                 fontsize=9, fontweight='bold')
+    ax.grid(True, axis='x', alpha=0.3, linewidth=0.4)
+    ax.tick_params(axis='x', labelsize=7)
+
+    from matplotlib.patches import Patch
+    ax.legend(handles=[
+        Patch(facecolor='#2ECC71', edgecolor='black', linewidth=0.4,
+              label='Component contributes (+Δ when dropped)'),
+        Patch(facecolor='#E74C3C', edgecolor='black', linewidth=0.4,
+              label='Component hurts (−Δ when dropped)'),
+    ], loc='lower right', fontsize=7, frameon=False)
+
+    plt.tight_layout()
+    plt.savefig(output_dir / f'ablation_meta_fusion_{task_type}.png',
+                dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"✓ Meta-fusion ablation figure saved")
+
+
+def _plot_normal_fusion_ablation(df_out, model, method, full_score,
+                                 metric, config, output_dir, task_type):
+    metric_label = config.metric_labels.get(metric, metric.upper())
+    vals = df_out['Delta'].values.astype(float)
+    if np.all(np.isnan(vals)):
+        print(f"⚠ No modality-proxy scores for {model} / {method}; "
+              f"skipping plot (see ablation_normal_fusion_{task_type}.csv)")
+        return
+    colors = ['#2ECC71' if v > 0 else '#E74C3C' for v in vals]
+
+    fig, ax = plt.subplots(figsize=(5, 3.4))
+    bars = ax.barh([0, 1], vals, color=colors, edgecolor='black',
+                   linewidth=0.5, alpha=0.88, height=0.55)
+    pad = max(0.01, 0.03 * np.abs(vals).max())
+    for bar, v in zip(bars, vals):
+        ha = 'left' if v >= 0 else 'right'
+        off = pad if v >= 0 else -pad
+        ax.text(bar.get_width() + off,
+                bar.get_y() + bar.get_height() / 2,
+                f'{v:+.3f}', va='center', ha=ha, fontsize=8)
+    ax.axvline(0, color='black', linewidth=0.8)
+    ax.set_yticks([0, 1])
+    ax.set_yticklabels(labels, fontsize=8)
+    ax.set_xlabel(f'Δ{metric_label} vs full fusion', fontsize=8)
+    ax.set_title(f'Modality ablation (approximate) — {model} / {method}\n'
+                 f'full {metric_label}={full_score:.3f}; '
+                 f'proxies are unimodal baselines',
+                 fontsize=9, fontweight='bold')
+    ax.grid(True, axis='x', alpha=0.3, linewidth=0.4)
+    ax.tick_params(axis='x', labelsize=7)
+
+    plt.tight_layout()
+    plt.savefig(output_dir / f'ablation_normal_fusion_{task_type}.png',
+                dpi=300, bbox_inches='tight')
+    plt.close()
+    print(f"✓ Normal-fusion ablation figure saved")
+
+
+# =======================================================================
+#  CROSS-MODEL METHOD COMPARISON  (the OLD "ablation", renamed)
+# =======================================================================
+
+def perform_method_comparison(df, config, task_type='classification',
+                              verbose=True):
+    """Cross-model method comparison — NOT an ablation.
+
+    Reference = best method's mean across models (e.g. 0.864). The paired
+    t-test tests H0: method A and method B have the same mean across the
+    model population. Written under an honest name so it cannot be
+    confused with a component-removal ablation.
+    """
     if task_type == 'classification':
         metric_name = config.ranking_metric_classification
         lower_is_better = False
@@ -2237,190 +2892,85 @@ def perform_ablation_analysis_all_patients(df, config, task_type='classification
         lower_is_better = True
 
     task_df = df[df['Task'] == task_type].copy()
-    if task_df.empty:
-        return {}
-
-    is_ensemble = task_df.apply(
-        lambda row: is_ensemble_method(row.get('Method'))
-                    or is_ensemble_method(row.get('Method_Label')),
-        axis=1,
-    )
-
-    if verbose:
-        ens_in = task_df[is_ensemble]['Method_Label'].unique().tolist()
-        print(f"  Ensemble/meta-fusion rows present (kept for ranking): "
-              f"{sorted(ens_in)}")
-
-    if metric_name not in task_df.columns:
-        if verbose:
-            print(f"  Warning: metric '{metric_name}' not found for {task_type}")
+    if task_df.empty or metric_name not in task_df.columns:
         return {}
 
     work = task_df.copy()
     work[metric_name] = pd.to_numeric(work[metric_name], errors='coerce')
-    n_before = len(work)
-    work = work[work[metric_name].notna()].copy()
-
+    work = work[work[metric_name].notna()]
     if task_type == 'regression':
-        n_before_plausible = len(work)
-        work = work[
-            work[metric_name].apply(
-                lambda v: is_plausible_regression_metric(v, metric_name)
-            )
-        ].copy()
-        if verbose:
-            print(f"\n  [ABLATION-VALIDATE] metric='{metric_name}' "
-                  f"({'lower' if lower_is_better else 'higher'} is better)")
-            print(f"    Rows before filter              : {n_before}")
-            print(f"    Rows after NaN filter           : {n_before_plausible}")
-            print(f"    Rows after plausibility filter  : {len(work)}")
-
+        work = work[work[metric_name].apply(
+            lambda v: is_plausible_regression_metric(v, metric_name))]
     if work.empty:
-        if verbose:
-            print(f"  Warning: No rows with plausible {metric_name} "
-                  f"for {task_type}")
         return {}
 
-    base_df = work
-    all_methods = base_df['Method_Label'].unique()
-
-    if verbose:
-        print(f"\n  Base methods with plausible {metric_name} for {task_type}: "
-              f"{len(all_methods)}")
-        for m in sorted(all_methods):
-            print(f"    ✓ {m}")
-
-    baseline_mask = base_df['Method_Label'].apply(is_baseline_method)
-    ranking_pool = base_df[~baseline_mask]
-
+    baseline_mask = work['Method_Label'].apply(is_baseline_method)
+    ranking_pool  = work[~baseline_mask]
     if ranking_pool.empty:
-        if verbose:
-            print("  ⚠ No non-baseline methods left for reference ranking — "
-                  "falling back to full pool")
-        ranking_pool = base_df
+        ranking_pool = work
 
-    method_performance = ranking_pool.groupby('Method_Label')[metric_name].mean()
-
-    if verbose:
-        print(f"\n  [ABLATION-RANK] Method mean {metric_name} "
-              f"({'lower' if lower_is_better else 'higher'} is better) "
-              f"[baselines excluded from pool]:")
-        ranked = (method_performance.sort_values(ascending=True)
-                  if lower_is_better
-                  else method_performance.sort_values(ascending=False))
-        for m, v in ranked.items():
-            print(f"    {v:+.4f}  {m}")
-
-        excluded_baselines = base_df[baseline_mask]['Method_Label'].unique().tolist()
-        if excluded_baselines:
-            print(f"\n  [ABLATION-RANK] Baselines excluded from reference pool:")
-            for b in excluded_baselines:
-                bval = base_df[base_df['Method_Label'] == b][metric_name].mean()
-                print(f"    {bval:+.4f}  {b}  (baseline)")
-
-    if lower_is_better:
-        best_method = method_performance.idxmin()
-        best_score = method_performance.min()
-    else:
-        best_method = method_performance.idxmax()
-        best_score = method_performance.max()
-
-    best_cell_rows = base_df[base_df['Method_Label'] == best_method]
-    best_cell = (best_cell_rows[metric_name].min() if lower_is_better
-                 else best_cell_rows[metric_name].max())
+    method_means = ranking_pool.groupby('Method_Label')[metric_name].mean()
+    ref_method = method_means.idxmin() if lower_is_better \
+                 else method_means.idxmax()
+    ref_mean   = method_means.min() if lower_is_better \
+                 else method_means.max()
 
     if verbose:
-        print(f"\n  Best base method (by mean): {best_method}")
-        print(f"    mean across models : {best_score:+.4f}")
-        print(f"    best single cell   : {best_cell:+.4f}")
-        print(f"    metric             : {metric_name}, "
-              f"{'lower' if lower_is_better else 'higher'} is better")
+        print(f"\n  [METHOD-COMPARISON] reference method = {ref_method}")
+        print(f"    reference mean {metric_name} = {ref_mean:.4f}")
+        print(f"    ⚠ This is a method-level comparison, NOT an ablation.")
 
-    ablation_results = []
-    skipped_methods = []
-
-    for method in all_methods:
-        if method == best_method:
+    rows = []
+    for method in work['Method_Label'].unique():
+        if method == ref_method:
             continue
-
-        method_df = base_df[base_df['Method_Label'] == method]
-        best_df = base_df[base_df['Method_Label'] == best_method]
-
-        method_values, best_values, paired_models = [], [], []
-        for model in method_df['Model'].unique():
-            m_val = method_df[method_df['Model'] == model][metric_name].values
-            b_val = best_df[best_df['Model'] == model][metric_name].values
-            if len(m_val) > 0 and len(b_val) > 0 \
-                    and not np.isnan(m_val[0]) and not np.isnan(b_val[0]):
-                method_values.append(m_val[0])
-                best_values.append(b_val[0])
-                paired_models.append(model)
-
-        if len(method_values) < 2:
-            skipped_methods.append((method, f"only {len(method_values)} paired samples"))
+        m_df = work[work['Method_Label'] == method]
+        r_df = work[work['Method_Label'] == ref_method]
+        mv, rv = [], []
+        for model in m_df['Model'].unique():
+            a = m_df[m_df['Model'] == model][metric_name].values
+            b = r_df[r_df['Model'] == model][metric_name].values
+            if len(a) and len(b) and not np.isnan(a[0]) and not np.isnan(b[0]):
+                mv.append(a[0]); rv.append(b[0])
+        if len(mv) < 2:
             continue
-
-        method_values = np.array(method_values)
-        best_values = np.array(best_values)
-
-        if lower_is_better:
-            diff = method_values - best_values
-        else:
-            diff = best_values - method_values
-
+        mv, rv = np.array(mv), np.array(rv)
+        diff = (rv - mv) if not lower_is_better else (mv - rv)
         try:
-            t_stat, p_value_ttest = ttest_rel(best_values, method_values)
+            t, p_t = ttest_rel(rv, mv)
         except Exception:
-            t_stat, p_value_ttest = np.nan, np.nan
-
+            t, p_t = np.nan, np.nan
         try:
-            _, p_value_wilcoxon = wilcoxon(best_values, method_values)
+            _, p_w = wilcoxon(rv, mv)
         except Exception:
-            p_value_wilcoxon = np.nan
-
-        pooled_std = np.sqrt(
-            (np.std(best_values, ddof=1) ** 2
-             + np.std(method_values, ddof=1) ** 2) / 2
-        )
-        effect_size = np.mean(diff) / pooled_std if pooled_std > 0 else np.nan
-
-        ablation_results.append({
-            'Removed_Component': method,
-            'Best_Method': best_method,
-            'Best_Score': np.mean(best_values),
-            'Removed_Score': np.mean(method_values),
-            'Difference': np.mean(diff),
-            'Difference_Std': np.std(diff),
-            't_statistic': t_stat,
-            'p_value_ttest': p_value_ttest,
-            'p_value_wilcoxon': p_value_wilcoxon,
-            'effect_size': effect_size,
-            'n_pairs': len(method_values),
-            'paired_models': paired_models,
-            'significant': (p_value_ttest < 0.05
-                            if not np.isnan(p_value_ttest) else False),
+            p_w = np.nan
+        rows.append({
+            'Compared_Method':  method,
+            'Reference_Method': ref_method,
+            'Reference_Mean':   float(np.mean(rv)),
+            'Compared_Mean':    float(np.mean(mv)),
+            'Mean_Difference':  float(np.mean(diff)),
+            'Std_Difference':   float(np.std(diff)),
+            't_statistic':      t,
+            'p_value_ttest':    p_t,
+            'p_value_wilcoxon': p_w,
+            'n_pairs':          len(mv),
+            'significant':      bool(p_t < 0.05) if not np.isnan(p_t) else False,
         })
 
-    if verbose and skipped_methods:
-        print(f"\n  Skipped methods (insufficient paired data):")
-        for method, reason in skipped_methods:
-            print(f"    ✗ {method}: {reason}")
-
-    ablation_df = pd.DataFrame(ablation_results)
-    if not ablation_df.empty:
-        ablation_df = ablation_df.sort_values('Difference', ascending=False)
+    cmp_df = pd.DataFrame(rows)
+    if not cmp_df.empty:
+        cmp_df = cmp_df.sort_values(
+            'Mean_Difference', ascending=False).reset_index(drop=True)
 
     return {
-        'best_method': best_method,
-        'best_score': best_score,
-        'best_cell': best_cell,
-        'ablation_results': ablation_df,
-        'metric': metric_name,
-        'metric_name': metric_name,
-        'lower_is_better': lower_is_better,
-        'skipped_methods': skipped_methods,
+        'reference_method':   ref_method,
+        'reference_mean':     float(ref_mean),
+        'metric':             metric_name,
+        'metric_name':        metric_name,
+        'lower_is_better':    lower_is_better,
+        'comparison_results': cmp_df,
     }
-
 
 # =======================================================================
 #  ROBUSTNESS SUMMARY
@@ -2489,124 +3039,82 @@ def _bootstrap_ci_row(method_label: str,
     return row if any_metric_present else None
 
 
-def plot_robustness_summary_all_patients(df: pd.DataFrame, output_dir: Path,
-                                         config: ExperimentConfig,
-                                         task_type: str = 'classification',
-                                         n_iterations: int = 1000):
+def plot_robustness_summary_all_patients(df, output_dir, config,
+                                         task_type='classification',
+                                         n_iterations=1000,
+                                         experiments=None):
+    """Runs BOTH analyses with distinct, honest filenames:
+
+      * ``run_model_ablation``          → ablation_meta_fusion_*  or
+                                          ablation_normal_fusion_*
+      * ``perform_method_comparison``   → method_comparison_*
+        (cross-model ranking; the old "ablation" — no longer misnamed)
+      * Bootstrap CIs                   → confidence_intervals_*
     """
-    Compute cross-model bootstrap confidence intervals for MULTIPLE
-    metrics, not just the ranking metric.
-
-      classification : macro_f1, sensitivity, specificity, roc_auc,
-                       balanced_accuracy  (any that exist as columns)
-      regression     : rmse, r2          (unchanged behaviour)
-
-    Output
-    ------
-    confidence_intervals_classification.csv  (or _regression.csv)
-        one row per Method_Label with columns:
-            <metric>_mean, <metric>_lower_ci, <metric>_upper_ci,
-            <metric>_std, <metric>_n_models
-        for every metric, plus `n_models` and `models`.
-
-    The old files (e.g. with `macro_f1_mean`) are superseded — but
-    because the same metric-prefixed columns are still present, any
-    downstream consumer that only looked at `<ranking_metric>_mean`
-    continues to work unchanged.
-    """
-    if df.empty:
-        return None, None
-
-    task_df = df[df['Task'] == task_type]
-    if task_df.empty:
-        return None, None
-
+    # ---- 1. Bootstrap CIs (unchanged) ----
     ci_df = None
-    ablation_data = None
+    if not df.empty:
+        task_df = df[df['Task'] == task_type]
+        if not task_df.empty:
+            metrics = (['macro_f1', 'sensitivity', 'specificity',
+                        'balanced_accuracy', 'roc_auc']
+                       if task_type == 'classification'
+                       else ['rmse', 'r2'])
+            metrics = [m for m in metrics if m in task_df.columns]
+            ranking = (config.ranking_metric_classification
+                       if task_type == 'classification'
+                       else config.ranking_metric_regression)
+            try:
+                rows = []
+                for label, g in task_df.groupby('Method_Label'):
+                    row = _bootstrap_ci_row(label, g, metrics,
+                                            task_type, n_iterations)
+                    if row is not None:
+                        rows.append(row)
+                ci_df = pd.DataFrame(rows)
+                if not ci_df.empty:
+                    sort_col = f'{ranking}_mean'
+                    lower = (task_type == 'regression')
+                    if sort_col in ci_df.columns:
+                        ci_df = ci_df.sort_values(
+                            sort_col, ascending=lower,
+                            na_position='last').reset_index(drop=True)
+                    out = output_dir / f'confidence_intervals_{task_type}.csv'
+                    ci_df.to_csv(out, index=False)
+                    print(f"✓ Confidence intervals saved: {out}")
+            except Exception as exc:
+                print(f"⚠ CI computation failed: {exc}")
 
-    if task_type == 'classification':
-        metric = config.ranking_metric_classification
-        lower_is_better = False
-        # ---- METRICS FOR WHICH WE WANT CIs ----
-        metrics_for_ci = [
-            'macro_f1', 'sensitivity', 'specificity',
-            'balanced_accuracy', 'roc_auc',
-        ]
-    else:
-        metric = config.ranking_metric_regression
-        lower_is_better = True
-        metrics_for_ci = ['rmse', 'r2']
+    # ---- 2. Real per-model ablation ----
+    ablation_result = None
+    if experiments is not None:
+        try:
+            ablation_result = run_model_ablation(
+                df, experiments, config, output_dir, task_type=task_type)
+        except Exception as exc:
+            import traceback
+            print(f"⚠ Model-specific ablation failed: {exc}")
+            traceback.print_exc()
 
-    # keep only metrics that actually exist in the dataframe
-    metrics_for_ci = [m for m in metrics_for_ci if m in task_df.columns]
+    # ---- 3. Method comparison (honestly renamed) ----
+    comparison = None
+    if not df.empty:
+        try:
+            comparison = perform_method_comparison(
+                df, config, task_type, verbose=True)
+            if comparison and not comparison.get(
+                    'comparison_results', pd.DataFrame()).empty:
+                comparison['comparison_results'].to_csv(
+                    output_dir / f'method_comparison_{task_type}.csv',
+                    index=False)
+        except Exception as exc:
+            print(f"⚠ Method comparison failed: {exc}")
 
-    try:
-        print(f"\n[CI] Computing cross-model CIs for {task_type} "
-              f"across metrics: {metrics_for_ci} "
-              f"(ranking metric={metric}, n_iterations={n_iterations})")
-
-        ci_rows = []
-        for method_label, g in task_df.groupby('Method_Label'):
-            row = _bootstrap_ci_row(method_label, g, metrics_for_ci,
-                                    task_type, n_iterations)
-            if row is not None:
-                ci_rows.append(row)
-
-        ci_df = pd.DataFrame(ci_rows)
-
-        if not ci_df.empty:
-            # Reorder so ranking-metric columns come first, then the rest,
-            # then the bookkeeping columns.
-            ordered_prefixes = [metric] + [m for m in metrics_for_ci
-                                            if m != metric]
-            ordered_cols = ['Method_Label']
-            for m in ordered_prefixes:
-                for suffix in ('_mean', '_lower_ci', '_upper_ci',
-                               '_std', '_n_models'):
-                    col = f'{m}{suffix}'
-                    if col in ci_df.columns:
-                        ordered_cols.append(col)
-            for extra in ('n_models', 'models'):
-                if extra in ci_df.columns:
-                    ordered_cols.append(extra)
-            # append anything we might have missed
-            ordered_cols += [c for c in ci_df.columns
-                             if c not in ordered_cols]
-            ci_df = ci_df[ordered_cols]
-
-            # sort by ranking metric mean (ascending if lower_is_better)
-            sort_col = f'{metric}_mean'
-            if sort_col in ci_df.columns:
-                ci_df = ci_df.sort_values(
-                    sort_col, ascending=lower_is_better,
-                    na_position='last',
-                ).reset_index(drop=True)
-
-            out_csv = output_dir / f'confidence_intervals_{task_type}.csv'
-            ci_df.to_csv(out_csv, index=False)
-            print(f"✓ Confidence intervals saved: {out_csv}")
-            print(f"  Columns: {list(ci_df.columns)}")
-    except Exception as e:
-        import traceback
-        print(f"⚠ Error computing confidence intervals: {e}")
-        traceback.print_exc()
-
-    try:
-        print(f"\n[ABLATION] Running ablation for {task_type}...")
-        ablation_data = perform_ablation_analysis_all_patients(
-            task_df, config, task_type, verbose=True,
-        )
-        if ablation_data and not ablation_data.get('ablation_results',
-                                                    pd.DataFrame()).empty:
-            plot_ablation_results_all_patients(ablation_data, output_dir,
-                                               config, task_type)
-    except Exception as e:
-        import traceback
-        print(f"⚠ Error computing ablation: {e}")
-        traceback.print_exc()
-
-    return ci_df, ablation_data
-
+    return {
+        'confidence_intervals': ci_df,
+        'real_ablation':        ablation_result,
+        'method_comparison':    comparison,
+    }
 
 # =======================================================================
 #  NAME SHORTENERS
@@ -2659,197 +3167,6 @@ def get_ultra_short_model_name(model_name: str, config: ExperimentConfig) -> str
         return f"{family}{size}"
     token = re.split(r'[ _\-]', name)[0]
     return token[:10] + size
-
-
-# =======================================================================
-#  ABLATION PLOT (single-column, no overlap)
-# =======================================================================
-
-def plot_ablation_results_all_patients(ablation_data: Dict, output_dir: Path,
-                                       config: ExperimentConfig,
-                                       task_type: str = 'classification'):
-    """
-    Two stacked panels for a single-column figure.
-
-    Top    : performance drop (Δ metric) vs the reference.
-    Bottom : −log10(p) from the paired t-test.
-
-    Method names are drawn on the TOP panel only. The y-axis is NOT
-    shared — both panels use identical y positions computed from the same
-    array, which avoids the shared-inverted-axis matplotlib trap.
-    """
-    ablation_df = ablation_data.get('ablation_results')
-    if ablation_df is None or ablation_df.empty:
-        print("Warning: No ablation data to plot")
-        return
-
-    metric_name = ablation_data['metric_name']
-    metric_label = config.metric_labels.get(metric_name, metric_name.upper())
-    best_method = ablation_data['best_method']
-    best_score = ablation_data['best_score']
-    best_cell = ablation_data.get('best_cell', best_score)
-    lower_is_better = ablation_data['lower_is_better']
-
-    # ---- Select bars ----
-    is_ens = ablation_df['Removed_Component'].apply(is_ensemble_method)
-    is_ref = (ablation_df['Removed_Component'].str.lower()
-              == str(best_method).lower())
-
-    base_only = ablation_df[~is_ens & ~is_ref].copy()
-    if base_only.empty:
-        plot_df = ablation_df[~is_ref].copy()
-    else:
-        plot_df = base_only
-
-    if plot_df.empty:
-        print("Warning: Nothing left to plot")
-        return
-
-    plot_df = plot_df.sort_values('Difference',
-                                  ascending=False).reset_index(drop=True)
-    plot_df = plot_df.dropna(subset=['Difference',
-                                     'p_value_ttest']).reset_index(drop=True)
-    if plot_df.empty:
-        print("Warning: No valid ablation rows to plot")
-        return
-
-    n_bars = len(plot_df)
-    # The y-positions are used by BOTH panels — this is what keeps them
-    # aligned without relying on shared axes.
-    y_pos = np.arange(n_bars)
-
-    # ---- Figure sizing ----
-    fig_height = max(3.6, 0.22 * n_bars + 1.6)
-    fig, (ax1, ax2) = plt.subplots(
-        2, 1, figsize=(3.5, fig_height),
-        sharex=False, sharey=False,
-        gridspec_kw={'height_ratios': [1, 1], 'hspace': 0.28},
-    )
-    fig.subplots_adjust(
-        left=0.52, right=0.96, top=0.93, bottom=0.10,
-    )
-
-    # =========================================================
-    #  Panel (a) — Performance drop
-    # =========================================================
-    colors = ['#2ECC71' if sig else '#E74C3C'
-              for sig in plot_df['significant']]
-    bars = ax1.barh(y_pos, plot_df['Difference'].values, color=colors,
-                    alpha=0.88, height=0.62,
-                    edgecolor='black', linewidth=0.5)
-
-    xmax1 = max(0.01, plot_df['Difference'].abs().max())
-    pad1 = 0.04 * xmax1
-    for bar, val in zip(bars, plot_df['Difference'].values):
-        if val >= 0:
-            ax1.text(bar.get_width() + pad1,
-                     bar.get_y() + bar.get_height() / 2,
-                     f'{val:.3f}', va='center', ha='left', fontsize=6.0)
-        else:
-            ax1.text(bar.get_width() - pad1,
-                     bar.get_y() + bar.get_height() / 2,
-                     f'{val:.3f}', va='center', ha='right', fontsize=6.0)
-
-    ax1.axvline(x=0, color='black', linestyle='-', alpha=0.6, linewidth=0.9)
-    ax1.set_xlabel(f'Δ{metric_label} vs reference',
-                   fontsize=7.0, labelpad=2)
-    ax1.set_title(
-        f'(a) Ablation vs reference ({best_method} = {best_score:.3f})',
-        fontsize=7.2, fontweight='bold', pad=3,
-    )
-    ax1.grid(True, alpha=0.30, axis='x', linewidth=0.4)
-    ax1.tick_params(axis='x', labelsize=6.0, pad=2, length=2.0)
-    ax1.set_ylim(n_bars - 0.5, -0.5)   # inverted y-axis without sharey
-
-    # Method names on panel (a) only
-    for y, name in zip(y_pos, plot_df['Removed_Component'].values):
-        ax1.text(-0.02, y, name,
-                 transform=ax1.get_yaxis_transform(),
-                 ha='right', va='center', fontsize=6.0)
-    ax1.set_yticks([])
-
-    from matplotlib.patches import Patch
-    from matplotlib.lines import Line2D
-    legend1 = [
-        Patch(facecolor='#2ECC71', alpha=0.88, edgecolor='black',
-              linewidth=0.4, label='Significant (p < 0.05)'),
-        Patch(facecolor='#E74C3C', alpha=0.88, edgecolor='black',
-              linewidth=0.4, label='Not significant'),
-        Line2D([0], [0], color='red', linestyle='--', linewidth=1.0,
-               alpha=0.8, label='p = 0.05'),
-    ]
-
-    # =========================================================
-    #  Panel (b) — Statistical significance
-    # =========================================================
-    p_values = plot_df['p_value_ttest'].fillna(1.0).values
-    log_p = -np.log10(np.clip(p_values, 1e-300, 1.0))
-    colors2 = ['#2ECC71' if sig else '#E74C3C'
-               for sig in plot_df['significant']]
-    bars2 = ax2.barh(y_pos, log_p, color=colors2, alpha=0.88,
-                     height=0.62, edgecolor='black', linewidth=0.5)
-
-    xmax2 = max(0.5, log_p.max() * 1.20)
-    pad2 = 0.04 * xmax2
-    for bar, p_val in zip(bars2, p_values):
-        label = f'{p_val:.3f}' if p_val >= 0.001 else f'{p_val:.1e}'
-        ax2.text(bar.get_width() + pad2,
-                 bar.get_y() + bar.get_height() / 2,
-                 label, va='center', ha='left', fontsize=6.0,
-                 fontweight='bold')
-
-    ax2.axvline(x=-np.log10(0.05), color='red', linestyle='--',
-                alpha=0.8, linewidth=1.0, label='p = 0.05')
-    ax2.set_xlim(0, xmax2)
-    ax2.set_xlabel('−log10(p-value)  (paired t-test vs reference)',
-                   fontsize=7.0, labelpad=2)
-    ax2.set_title('(b) Statistical significance',
-                  fontsize=7.2, fontweight='bold', pad=3)
-    ax2.grid(True, alpha=0.30, axis='x', linewidth=0.4)
-    ax2.tick_params(axis='x', labelsize=6.0, pad=2, length=2.0)
-    
-    ax2.set_ylim(n_bars - 0.5, -0.5)   # same inversion, panel-local
-    ax2.set_yticks([])
-    ax2.set_ylabel('')
-
-    # ---- Save ----
-    out_png = output_dir / f'ablation_analysis_all_patients_{task_type}.png'
-    out_pdf = output_dir / f'ablation_analysis_all_patients_{task_type}.pdf'
-    fig.legend(handles=legend1,
-           loc='lower center',
-           bbox_to_anchor=(0.5, -0.02),
-           ncol=3, frameon=True, fontsize=5.8,
-           handletextpad=0.4, columnspacing=1.1,
-           borderpad=0.35, labelspacing=0.25)
-    fig.subplots_adjust(
-        left=0.52, right=0.96, top=0.93, bottom=0.16,   # ← was 0.10
-    )
-
-    plt.savefig(out_png, dpi=300, bbox_inches='tight')
-    plt.savefig(out_pdf, bbox_inches='tight')
-    plt.close()
-    print(f"\n✓ Ablation figure saved: {out_png}")
-
-    # ---- Sidecar CSV ----
-    summary_cols = ['Removed_Component', 'Removed_Score', 'Difference',
-                    'p_value_ttest', 'significant', 'effect_size', 'n_pairs']
-    summary_cols = [c for c in summary_cols if c in plot_df.columns]
-    plot_df[summary_cols].round(4).to_csv(
-        output_dir / f'ablation_summary_all_patients_{task_type}.csv',
-        index=False)
-
-    with open(output_dir / f'ablation_reference_{task_type}.txt', 'w') as f:
-        f.write(f"Reference method: {best_method}\n")
-        f.write(f"Reference {metric_label} (mean across models): "
-                f"{best_score:+.4f}\n")
-        f.write(f"Reference {metric_label} (best single cell): "
-                f"{best_cell:+.4f}\n")
-        f.write(f"Direction: "
-                f"{'lower is better' if lower_is_better else 'higher is better'}\n")
-        f.write(f"Base methods plotted ({len(plot_df)}):\n")
-        for comp in plot_df['Removed_Component'].tolist():
-            f.write(f"  - {comp}\n")
-
 
 # =======================================================================
 #  OTHER VISUALIZATION FUNCTIONS
@@ -3632,8 +3949,12 @@ def main():
     if not args.no_robustness:
         print(f"\n{'='*60}\nROBUSTNESS ANALYSIS\n{'='*60}")
         for task in df['Task'].unique():
-            plot_robustness_summary_all_patients(df, output_dir, config, task,
-                                                 args.bootstrap_iterations)
+            summary = plot_robustness_summary_all_patients(
+                df, output_dir, config,
+                task_type=task_type,
+                n_iterations=config.bootstrap_iterations,
+                experiments=experiments,        # ← required for real ablation
+            )
 
     if not args.no_scatter and 'regression' in df['Task'].unique():
         print(f"\n{'='*60}\nDYS + NORM SCATTER PLOTS\n{'='*60}")
